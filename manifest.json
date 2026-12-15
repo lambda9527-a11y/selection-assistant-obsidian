@@ -1,0 +1,10 @@
+{
+	"id": "selection-assistant",
+	"name": "Selection Assistant",
+	"version": "1.0.0",
+	"minAppVersion": "1.11.4",
+	"description": "Translate, summarize, optimize prompts, and read selected text aloud via a floating toolbar, with an optional Windows global companion.",
+	"author": "lambda9527-a11y",
+	"authorUrl": "https://github.com/lambda9527-a11y",
+	"isDesktopOnly": true
+}
