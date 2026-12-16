@@ -32,6 +32,7 @@ jobs:
             main.js
             manifest.json
             styles.css
+            dist/selection-helper.exe
       - name: Create GitHub Release
         shell: pwsh
         env:

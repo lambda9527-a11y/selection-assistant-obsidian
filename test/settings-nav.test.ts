@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	buildCompanionInstallDir,
+	buildCompanionReleaseUrl,
+	COMPANION_RELEASES_BASE_URL,
 	DEFAULT_SETTINGS_TAB,
 	getNextSettingsTabId,
 	getSettingsTabMeta,
 	isSettingsTabId,
+	normalizeCompanionReleaseTag,
+	normalizeHelperExePath,
 	normalizeSettingsTabId,
 	SETTINGS_TABS,
 	type SettingsTabId,
@@ -135,5 +140,63 @@ describe("getNextSettingsTabId keyboard navigation", () => {
 		assert.equal(getNextSettingsTabId(invalid, "Home"), SETTINGS_TABS[0].id);
 		assert.equal(getNextSettingsTabId(invalid, "End"), SETTINGS_TABS[SETTINGS_TABS.length - 1].id);
 		assert.equal(getNextSettingsTabId(invalid, "Enter"), null);
+	});
+});
+
+describe("companion GitHub Releases guidance helpers", () => {
+	it("normalizes semver tags and builds matching GitHub Release URLs", () => {
+		assert.equal(normalizeCompanionReleaseTag("1.0.2"), "1.0.2");
+		assert.equal(normalizeCompanionReleaseTag(" v1.0.3-beta.1 "), "1.0.3-beta.1");
+		assert.equal(
+			buildCompanionReleaseUrl("1.0.2"),
+			`${COMPANION_RELEASES_BASE_URL}/tag/1.0.2`,
+		);
+		assert.equal(
+			buildCompanionReleaseUrl("v1.0.3"),
+			`${COMPANION_RELEASES_BASE_URL}/tag/1.0.3`,
+		);
+	});
+
+	it("falls back to /releases/latest for empty or unsafe version strings", () => {
+		const invalidVersions = ["", "   ", null, undefined, "../evil", "1.0", "1.0.2?foo=bar", "main"];
+		for (const v of invalidVersions) {
+			assert.equal(normalizeCompanionReleaseTag(v), "");
+			assert.equal(buildCompanionReleaseUrl(v), `${COMPANION_RELEASES_BASE_URL}/latest`);
+		}
+	});
+
+	it("extracts Windows and POSIX install directories and strips paired surrounding quotes", () => {
+		assert.equal(
+			normalizeHelperExePath('  "C:\\Program Files\\Helper\\selection-helper.exe"  '),
+			"C:\\Program Files\\Helper\\selection-helper.exe",
+		);
+		assert.equal(
+			normalizeHelperExePath("'D:\\tools\\selection-helper.exe'"),
+			"D:\\tools\\selection-helper.exe",
+		);
+		assert.equal(
+			normalizeHelperExePath('"D:\\unmatched\\selection-helper.exe'),
+			'"D:\\unmatched\\selection-helper.exe',
+		);
+		assert.equal(
+			buildCompanionInstallDir('"C:\\Program Files\\Helper\\selection-helper.exe"'),
+			"C:\\Program Files\\Helper",
+		);
+		assert.equal(
+			buildCompanionInstallDir("D:\\coding lifecycle\\.obsidian\\plugins\\selection-assistant\\selection-helper.exe"),
+			"D:\\coding lifecycle\\.obsidian\\plugins\\selection-assistant",
+		);
+		assert.equal(
+			buildCompanionInstallDir("C:\\selection-helper.exe"),
+			"C:\\",
+		);
+		assert.equal(
+			buildCompanionInstallDir("/vault/.obsidian/plugins/selection-assistant/selection-helper.exe"),
+			"/vault/.obsidian/plugins/selection-assistant",
+		);
+		assert.equal(buildCompanionInstallDir("/selection-helper.exe"), "/");
+		assert.equal(buildCompanionInstallDir("selection-helper.exe"), "");
+		assert.equal(buildCompanionInstallDir("   "), "");
+		assert.equal(buildCompanionInstallDir(null), "");
 	});
 });

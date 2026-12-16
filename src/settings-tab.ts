@@ -51,9 +51,13 @@ import {
 	type DiscoveredSkill,
 } from "./translation-skills.ts";
 import {
+	buildCompanionInstallDir,
+	buildCompanionReleaseUrl,
 	DEFAULT_SETTINGS_TAB,
 	getNextSettingsTabId,
 	getSettingsTabMeta,
+	normalizeCompanionReleaseTag,
+	normalizeHelperExePath,
 	SETTINGS_TABS,
 	type SettingsTabId,
 } from "./settings-tabs-meta.ts";
@@ -704,7 +708,9 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 
 		const screenshotSummary = companionRunning
 			? `快捷键 ${s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY} · 窗口聚焦${s.screenshotWindowFocusEnabled ? "开启" : "关闭"}`
-			: "需可选 Windows 伴生程序";
+			: process.platform === "win32"
+				? "内置模式 · 跨应用划词与截图需手动安装 Windows 伴生程序"
+				: "仅支持 Windows 伴生程序";
 
 		const diagWarn = this.isHelperUnhealthy(st);
 		let diagSummary: string;
@@ -773,7 +779,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	private formatHelperPathDesc(): string {
 		const s = this.plugin.settings;
 		const effective = this.plugin.getHelperStatus().exePath;
-		const custom = s.helperExePath.trim();
+		const custom = normalizeHelperExePath(s.helperExePath);
 		if (custom) {
 			return `当前指定自定义路径：${custom}（本插件不会自动下载任何可执行文件）。`;
 		}
@@ -788,6 +794,12 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		root.empty();
 
 		const st = this.plugin.getHelperStatus();
+		const releaseTag = normalizeCompanionReleaseTag(this.plugin.manifest.version);
+		const releaseUrl = buildCompanionReleaseUrl(this.plugin.manifest.version);
+		const releaseBtnLabel = releaseTag
+			? `打开 GitHub Releases (v${releaseTag}) ↗`
+			: "打开 GitHub Releases ↗";
+
 		if (this.plugin.isCompanionRunning()) {
 			root.createDiv({
 				cls: "sa-tts-status-title",
@@ -796,6 +808,16 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			root.createDiv({
 				cls: "sa-tts-status-sub",
 				text: "跨应用全局划词、桌面/长图截图与伴生离线语音均已激活。",
+			});
+			const actions = root.createDiv({ cls: "sa-companion-actions" });
+			actions.createEl("a", {
+				cls: "sa-companion-release-link is-subtle",
+				text: releaseTag ? `查看 GitHub Releases (v${releaseTag}) ↗` : "查看 GitHub Releases ↗",
+				attr: {
+					href: releaseUrl,
+					target: "_blank",
+					rel: "noopener noreferrer",
+				},
 			});
 			return;
 		}
@@ -806,8 +828,48 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		});
 		root.createDiv({
 			cls: "sa-tts-status-sub",
-			text: "Obsidian 内划词翻译、解释、总结、提示词优化与朗读已开箱即用，无需外部程序。如需系统级跨应用划词、桌面/长图截图或本地 Sherpa-ONNX 语音，可手动安装或自行编译可选的 Windows 伴生程序（selection-helper.exe），放入插件目录或在下方指定本地路径。",
+			text: "Obsidian 内划词翻译、解释、总结、提示词优化与朗读已开箱即用，无需外部程序。如需系统级跨应用划词、桌面/长图截图或本地 Sherpa-ONNX 语音，可手动从 GitHub Releases 下载或自行编译可选 Windows 伴生程序（selection-helper.exe）。",
 		});
+
+		const actions = root.createDiv({ cls: "sa-companion-actions" });
+		actions.createEl("a", {
+			cls: "sa-companion-release-link",
+			text: releaseBtnLabel,
+			attr: {
+				href: releaseUrl,
+				target: "_blank",
+				rel: "noopener noreferrer",
+			},
+		});
+
+		const targetDir = buildCompanionInstallDir(st.exePath);
+		if (process.platform === "win32" && targetDir) {
+			const hasCustomPath = normalizeHelperExePath(this.plugin.settings.helperExePath).length > 0;
+			const copyBtn = actions.createEl("button", {
+				cls: "sa-companion-copy-btn",
+				text: hasCustomPath ? "复制当前目标目录" : "复制默认放置目录",
+				attr: { type: "button", title: targetDir },
+			});
+			copyBtn.addEventListener("click", () => {
+				void (async () => {
+					try {
+						await navigator.clipboard.writeText(targetDir);
+						new Notice(`已复制目录路径：${targetDir}`);
+					} catch {
+						new Notice("复制目录路径失败，请直接从下方路径说明手动复制。");
+					}
+				})();
+			});
+		}
+
+		root.createDiv({
+			cls: "sa-companion-guide-steps",
+			text:
+				process.platform === "win32"
+					? "手动配置步骤：1. 在浏览器打开上述 Release 页面核对来源后手动下载 selection-helper.exe（也可从仓库源码执行 npm run build:helper 自行编译）；2. 放入默认插件目录或在下方填写固定路径；3. 点击「重新检测启动」。"
+					: "说明：当前系统非 Windows，已自动运行在跨平台内置模式；GitHub Releases 中的 selection-helper.exe 仅适用于 Windows 10/11。",
+		});
+
 		if (st.state === "error" && st.lastError) {
 			root.createDiv({
 				cls: "sa-tts-error-line",
@@ -834,9 +896,8 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 				t.setPlaceholder("留空使用插件目录默认 selection-helper.exe")
 					.setValue(s.helperExePath)
 					.onChange((val) => {
-						s.helperExePath = val.trim();
+						s.helperExePath = normalizeHelperExePath(val);
 						this.plugin.setCustomHelperPath(s.helperExePath);
-						this.helperPathSetting?.setDesc(this.formatHelperPathDesc());
 						this.plugin.scheduleSaveSettings();
 					});
 			})
@@ -845,7 +906,6 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 					s.helperExePath = "";
 					this.helperPathText?.setValue("");
 					this.plugin.setCustomHelperPath("");
-					this.helperPathSetting?.setDesc(this.formatHelperPathDesc());
 					void this.plugin.saveSettings();
 				}),
 			)
@@ -3032,7 +3092,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 				: "尚无划词记录",
 		);
 
-		new Setting(root)
+		const diagActions = new Setting(root)
 			.setName("诊断操作")
 			.addButton((b) =>
 				b.setButtonText("运行自检").onClick(() => {
@@ -3048,12 +3108,19 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 					this.plugin.restartHelper();
 					new Notice("正在重新检测并启动可选 Windows 伴生程序…");
 				}),
-			)
-			.addButton((b) =>
-				b.setButtonText("清空日志").onClick(() => {
-					this.plugin.clearDiagnostics();
+			);
+		if (!this.plugin.isCompanionRunning()) {
+			diagActions.addButton((b) =>
+				b.setButtonText("配置伴生程序").onClick(() => {
+					this.selectTab("screenshot", { scrollTop: true });
 				}),
 			);
+		}
+		diagActions.addButton((b) =>
+			b.setButtonText("清空日志").onClick(() => {
+				this.plugin.clearDiagnostics();
+			}),
+		);
 
 		const list = this.plugin.diagnostics.list();
 		if (list.length > 0) {

@@ -9,6 +9,7 @@ import {
 	resolveEffectiveScreenshotDir,
 } from "./capture-paths.ts";
 import { QUICK_CARD_LANGUAGES } from "./languages.ts";
+import { normalizeHelperExePath } from "./settings-tabs-meta.ts";
 import { resolveActiveSkinPreset } from "./skins.ts";
 import { resolveActiveSherpaPayload } from "./offline-tts.ts";
 import {
@@ -109,7 +110,7 @@ export class HelperBridge {
 	}
 
 	setCustomHelperPath(customPath: string): void {
-		this.customHelperPath = (customPath ?? "").trim();
+		this.customHelperPath = normalizeHelperExePath(customPath);
 		this.status.exePath = this.resolveEffectiveHelperPath();
 	}
 
@@ -120,7 +121,7 @@ export class HelperBridge {
 	}
 
 	private resolveEffectiveHelperPath(settings?: Pick<SelectionAssistantSettings, "helperExePath"> | null): string {
-		const fromSettings = typeof settings?.helperExePath === "string" ? settings.helperExePath.trim() : "";
+		const fromSettings = normalizeHelperExePath(settings?.helperExePath);
 		if (fromSettings) return fromSettings;
 		if (this.customHelperPath) return this.customHelperPath;
 		return this.resolveDefaultHelperPath();

@@ -67,6 +67,45 @@ export function getSettingsTabMeta(id: SettingsTabId): SettingsTabMeta {
 	return SETTINGS_TABS.find((t) => t.id === id) ?? SETTINGS_TABS[0];
 }
 
+export const COMPANION_RELEASES_BASE_URL =
+	"https://github.com/lambda9527-a11y/selection-assistant-obsidian/releases";
+
+const SEMVER_TAG_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+export function normalizeCompanionReleaseTag(version: string | null | undefined): string {
+	const cleaned = (version ?? "").trim().replace(/^v/i, "");
+	return SEMVER_TAG_RE.test(cleaned) ? cleaned : "";
+}
+
+export function buildCompanionReleaseUrl(version: string | null | undefined): string {
+	const tag = normalizeCompanionReleaseTag(version);
+	return tag
+		? `${COMPANION_RELEASES_BASE_URL}/tag/${tag}`
+		: `${COMPANION_RELEASES_BASE_URL}/latest`;
+}
+
+export function normalizeHelperExePath(exePath: string | null | undefined): string {
+	let cleaned = (exePath ?? "").trim();
+	if (
+		cleaned.length >= 2 &&
+		((cleaned.startsWith("\"") && cleaned.endsWith("\"")) ||
+			(cleaned.startsWith("'") && cleaned.endsWith("'")))
+	) {
+		cleaned = cleaned.slice(1, -1).trim();
+	}
+	return cleaned;
+}
+
+export function buildCompanionInstallDir(exePath: string | null | undefined): string {
+	const trimmed = normalizeHelperExePath(exePath).replace(/[\\/]+$/, "");
+	if (!trimmed) return "";
+	const lastSep = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+	if (lastSep < 0) return "";
+	if (lastSep === 0) return trimmed.slice(0, 1);
+	if (lastSep === 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 3);
+	return trimmed.slice(0, lastSep);
+}
+
 export function getNextSettingsTabId(current: SettingsTabId, key: string): SettingsTabId | null {
 	const count = SETTINGS_TABS.length;
 	if (count === 0) return null;
