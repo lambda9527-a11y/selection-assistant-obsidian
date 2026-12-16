@@ -1,6 +1,6 @@
 {
 	"name": "selection-assistant-obsidian",
-	"version": "1.0.1",
+	"version": "1.0.2",
 	"type": "module",
 	"private": true,
 	"license": "MIT",
@@ -11,7 +11,7 @@
 	},
 	"homepage": "https://github.com/lambda9527-a11y/selection-assistant-obsidian#readme",
 	"bugs": "https://github.com/lambda9527-a11y/selection-assistant-obsidian/issues",
-	"description": "Floating selection toolbar for streaming AI translation with in-place replacement, summary, prompt optimization, and read-aloud, plus optional Windows global companion.",
+	"description": "Floating selection toolbar for streaming AI translation, explanation, summary, prompt optimization, and read-aloud, plus optional Windows global companion.",
 	"keywords": [
 		"obsidian",
 		"obsidian-plugin",

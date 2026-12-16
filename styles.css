@@ -312,7 +312,7 @@
 
 .sa-order-list {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+	grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));
 	gap: 8px;
 	margin-top: 4px;
 	margin-bottom: var(--size-4-4);
@@ -383,6 +383,47 @@
 	color: var(--text-muted);
 	white-space: nowrap;
 	flex-shrink: 0;
+}
+
+.sa-order-hover-wrap {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+	cursor: default;
+}
+
+.sa-order-hover-wrap.is-disabled {
+	opacity: 0.5;
+}
+
+.sa-order-hover-label {
+	font-size: 11px;
+	color: var(--text-muted);
+	white-space: nowrap;
+}
+
+.sa-order-hover-select {
+	height: 24px;
+	min-width: 66px;
+	max-width: 108px;
+	padding: 0 4px 0 6px;
+	border-radius: var(--radius-s);
+	border: 1px solid var(--background-modifier-border);
+	background-color: var(--background-primary);
+	color: var(--text-normal);
+	font-size: 11px;
+	line-height: 1.2;
+	cursor: pointer;
+	box-shadow: none;
+}
+
+.sa-order-hover-select:hover:not(:disabled) {
+	border-color: var(--interactive-accent);
+}
+
+.sa-order-hover-select:disabled {
+	cursor: not-allowed;
 }
 
 .sa-order-actions {
@@ -1004,6 +1045,7 @@
 .sa-color-swatch:focus-visible,
 .sa-color-picker:focus-visible,
 .sa-order-move-btn:focus-visible,
+.sa-order-hover-select:focus-visible,
 .sa-skill-mini-btn:focus-visible,
 .sa-skill-checkbox:focus-visible,
 .sa-prompt-area:focus-visible,
@@ -1110,9 +1152,11 @@
 }
 
 .sa-inapp-btn {
+	position: relative;
 	display: inline-flex;
 	align-items: center;
 	gap: 0.28em;
+	min-height: calc(26px * var(--sa-pill-scale, 1));
 	height: auto;
 	margin: 0;
 	padding: 0.34em 0.58em;
@@ -1127,6 +1171,25 @@
 	white-space: nowrap;
 	cursor: pointer;
 	transition: background 0.1s ease, color 0.1s ease;
+}
+
+.sa-inapp-btn.has-hover-sub::after {
+	content: "";
+	position: absolute;
+	top: 2px;
+	left: 50%;
+	width: 3px;
+	height: 3px;
+	border-radius: 999px;
+	transform: translateX(-50%);
+	background: var(--sa-accent, var(--interactive-accent));
+	opacity: 0.65;
+	pointer-events: none;
+	transition: opacity 0.1s ease;
+}
+
+.sa-inapp-btn.has-hover-sub:hover::after {
+	opacity: 1;
 }
 
 .sa-inapp-btn:hover {
@@ -1153,6 +1216,106 @@
 }
 
 .sa-inapp-btn-icon {
+	font-size: 0.92em;
+	line-height: 1;
+	opacity: 0.88;
+}
+
+/* 90%-size floating hover sub-action pill anchored above (or below) paired primary buttons */
+.sa-inapp-hover-pill {
+	position: fixed;
+	left: var(--sa-hover-x, -9999px);
+	top: var(--sa-hover-y, -9999px);
+	z-index: 10000;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0.24em 0.34em;
+	font-size: calc(13px * var(--sa-pill-scale, 1) * 0.9);
+	line-height: 1.2;
+	border-radius: 9px;
+	border: 1px solid var(--sa-border, var(--background-modifier-border));
+	background: var(--sa-surface-alt, var(--background-secondary));
+	color: var(--sa-text, var(--text-normal));
+	box-shadow:
+		inset 0 1px 0 var(--sa-highlight-top, rgba(255, 255, 255, 0.1)),
+		0 6px 18px rgba(0, 0, 0, 0.2),
+		0 2px 5px rgba(0, 0, 0, 0.1);
+	user-select: none;
+	opacity: 0;
+	visibility: hidden;
+	pointer-events: none;
+	transform: translateY(2px);
+	transition: opacity 0.1s ease, transform 0.1s ease;
+}
+
+.sa-inapp-hover-pill.is-visible {
+	opacity: 1;
+	visibility: visible;
+	pointer-events: auto;
+	transform: translateY(0);
+}
+
+.sa-inapp-hover-pill.is-speaking-stop {
+	border-color: color-mix(in srgb, var(--sa-danger-bg, var(--text-error)) 65%, var(--sa-border, var(--background-modifier-border)));
+}
+
+.sa-inapp-hover-pill.is-copied {
+	border-color: color-mix(in srgb, var(--sa-accent, var(--interactive-accent)) 65%, var(--sa-border, var(--background-modifier-border)));
+}
+
+.sa-inapp-hover-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.28em;
+	min-height: calc(26px * var(--sa-pill-scale, 1) * 0.9);
+	height: auto;
+	margin: 0;
+	padding: 0.34em 0.58em;
+	border: none;
+	border-radius: 6.3px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--sa-text, var(--text-normal));
+	font-size: inherit;
+	font-weight: var(--sa-pill-font-weight, 600);
+	line-height: 1.2;
+	white-space: nowrap;
+	cursor: pointer;
+	transition: background 0.1s ease, color 0.1s ease;
+}
+
+.sa-inapp-hover-btn:hover:not(:disabled) {
+	background: var(--sa-hover-bg, var(--background-modifier-hover));
+}
+
+.sa-inapp-hover-btn:disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+.sa-inapp-hover-btn.is-speaking-stop {
+	background: var(--sa-danger-bg, var(--text-error));
+	color: var(--sa-danger-text, #ffffff);
+}
+
+.sa-inapp-hover-btn.is-speaking-stop:hover:not(:disabled) {
+	background: var(--sa-danger-bg, var(--text-error));
+	color: var(--sa-danger-text, #ffffff);
+}
+
+.sa-inapp-hover-btn.is-copied {
+	background: var(--sa-accent, var(--interactive-accent));
+	color: var(--sa-accent-text, var(--text-on-accent));
+}
+
+.sa-inapp-hover-btn.is-copied:hover:not(:disabled) {
+	background: var(--sa-accent, var(--interactive-accent));
+	color: var(--sa-accent-text, var(--text-on-accent));
+}
+
+.sa-inapp-hover-icon {
 	font-size: 0.92em;
 	line-height: 1;
 	opacity: 0.88;
@@ -1239,6 +1402,18 @@
 	text-overflow: ellipsis;
 }
 
+.sa-inapp-card-state {
+	font-size: 11.5px;
+	font-weight: 500;
+	color: var(--sa-text-muted, var(--text-muted));
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+.sa-inapp-card-state.is-error {
+	color: var(--sa-danger-bg, var(--text-error));
+}
+
 .sa-inapp-card-header-ops {
 	display: inline-flex;
 	align-items: center;
@@ -1321,9 +1496,82 @@
 	font-size: calc(14px * var(--sa-card-font-scale, 1));
 	line-height: 1.65;
 	color: var(--sa-text, var(--text-normal));
-	white-space: pre-wrap;
+	white-space: normal;
+	overflow-wrap: anywhere;
 	word-break: break-word;
 	user-select: text;
+}
+
+.sa-inapp-card-body .sa-md-p {
+	margin: 0 0 0.32em;
+}
+
+.sa-inapp-card-body .sa-md-p:last-child {
+	margin-bottom: 0;
+}
+
+.sa-inapp-card-body .sa-md-spacer {
+	height: 0.45em;
+}
+
+.sa-inapp-card-body .sa-md-heading {
+	margin: 0.55em 0 0.28em;
+	font-size: 1.06em;
+	font-weight: 700;
+	line-height: 1.4;
+	color: var(--sa-text, var(--text-normal));
+}
+
+.sa-inapp-card-body .sa-md-heading:first-child {
+	margin-top: 0;
+}
+
+.sa-inapp-card-body .sa-md-bullet,
+.sa-inapp-card-body .sa-md-sub-bullet {
+	display: flex;
+	align-items: baseline;
+	gap: 0.42em;
+	margin: 0.16em 0;
+}
+
+.sa-inapp-card-body .sa-md-bullet {
+	padding-left: 0.25em;
+}
+
+.sa-inapp-card-body .sa-md-bullet.is-after-lead {
+	margin-top: 0.52em;
+}
+
+.sa-inapp-card-body .sa-md-sub-bullet {
+	padding-left: 1.35em;
+	font-size: 0.96em;
+}
+
+.sa-inapp-card-body .sa-md-bullet-marker {
+	flex: 0 0 auto;
+	color: var(--sa-text-muted, var(--text-muted));
+	font-weight: 600;
+	user-select: none;
+}
+
+.sa-inapp-card-body .sa-md-bullet-content {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.sa-inapp-card-body .sa-md-bold {
+	font-weight: 700;
+	color: var(--sa-text, var(--text-normal));
+}
+
+.sa-inapp-card-body .sa-md-code {
+	font-family: var(--font-monospace);
+	font-size: 0.9em;
+	padding: 0.08em 0.36em;
+	border-radius: 4px;
+	background: color-mix(in srgb, var(--sa-accent, var(--interactive-accent)) 14%, var(--sa-surface-alt, var(--background-secondary)));
+	border: 1px solid color-mix(in srgb, var(--sa-accent, var(--interactive-accent)) 24%, transparent);
+	color: var(--sa-text, var(--text-normal));
 }
 
 .sa-inapp-card-error {
@@ -1494,6 +1742,7 @@
 }
 
 .sa-inapp-more-btn.is-hidden,
+.sa-inapp-card-state.is-hidden,
 .sa-inapp-lang-select.is-hidden,
 .sa-inapp-card-status.is-hidden,
 .sa-inapp-card-text.is-hidden,
@@ -1505,6 +1754,7 @@
 }
 
 .sa-inapp-btn:focus-visible,
+.sa-inapp-hover-btn:focus-visible,
 .sa-inapp-icon-btn:focus-visible,
 .sa-inapp-lang-select:focus-visible,
 .sa-inapp-card-btn:focus-visible,
@@ -1516,6 +1766,9 @@
 @media (prefers-reduced-motion: reduce) {
 	.sa-inapp-pill,
 	.sa-inapp-btn,
+	.sa-inapp-btn.has-hover-sub::after,
+	.sa-inapp-hover-pill,
+	.sa-inapp-hover-btn,
 	.sa-inapp-card,
 	.sa-inapp-icon-btn,
 	.sa-inapp-card-btn,
@@ -1524,6 +1777,7 @@
 		transition: none;
 	}
 	.sa-inapp-pill,
+	.sa-inapp-hover-pill,
 	.sa-inapp-card,
 	.sa-inapp-speak-menu {
 		transform: none;

@@ -6,6 +6,7 @@ import {
 	MIN_FONT_SCALE,
 	MIN_TOOLBAR_SCALE,
 	normalizeHexColor,
+	normalizeToolbarHoverMap,
 	normalizeToolbarOrder,
 } from "./policy.ts";
 import { resolveActiveSkinPreset } from "./skins.ts";
@@ -38,16 +39,29 @@ export interface ToolbarButtonMeta {
 	ariaLabel: string;
 }
 
+export type InlineSegment = {
+	kind: "text" | "bold" | "code";
+	text: string;
+};
+
+export type MarkdownBlock = {
+	kind: "paragraph" | "heading" | "bullet" | "sub-bullet" | "blank";
+	segments: InlineSegment[];
+};
+
 export const BUILTIN_TOOLBAR_META: Record<BuiltInToolbarButtonId, ToolbarButtonMeta> = {
 	translate: { icon: "译", label: "翻译", ariaLabel: "翻译选中文本" },
+	copy: { icon: "⎘", label: "复制", ariaLabel: "复制选中文本" },
+	explain: { icon: "？", label: "解释", ariaLabel: "解释选中文本" },
+	speak: { icon: "♪", label: "朗读", ariaLabel: "朗读选中文本" },
 	summary: { icon: "≡", label: "总结", ariaLabel: "总结选中文本" },
 	optimize_prompt: { icon: "✦", label: "优化", ariaLabel: "优化提示词" },
-	speak: { icon: "♪", label: "朗读", ariaLabel: "朗读选中文本" },
-	copy: { icon: "⎘", label: "复制", ariaLabel: "复制选中文本" },
 };
 
 const EDGE_MARGIN = 10;
 const ANCHOR_GAP = 10;
+const HOVER_EDGE_MARGIN = 6;
+const HOVER_ANCHOR_GAP = 4;
 
 const SPEECH_LANG_MAP: Record<string, string> = {
 	"zh-hans": "zh-CN",
@@ -174,6 +188,209 @@ export function clampDraggedPosition(x: number, y: number, overlaySize: SizeBox,
 }
 
 /**
+ * Resolves the built-in hover sub-action for a primary toolbar button, filtering out
+ * disabled hover mode, self-pairings, and Windows-companion-only actions ("screenshot").
+ */
+export function resolveBuiltInHoverSubAction(
+	hostId: BuiltInToolbarButtonId,
+	settings: Pick<SelectionAssistantSettings, "toolbarHoverEnabled" | "toolbarHoverMap">,
+): BuiltInToolbarButtonId | null {
+	if (!settings.toolbarHoverEnabled) return null;
+	const normalized = normalizeToolbarHoverMap(settings.toolbarHoverMap);
+	const subId = normalized[hostId];
+	if (!subId || subId === hostId || subId === "screenshot") return null;
+	return subId;
+}
+
+/**
+ * Positions the 90%-size hover sub-action pill centered horizontally on `hostRect`,
+ * preferring 4px above and flipping 4px below if top margin (<6px) is insufficient.
+ */
+export function clampHoverPillPosition(hostRect: AnchorBox, hoverSize: SizeBox, viewport: SizeBox): Point2D {
+	const vw = Math.max(0, finiteOr(viewport.width));
+	const vh = Math.max(0, finiteOr(viewport.height));
+	const hw = Math.max(0, finiteOr(hoverSize.width));
+	const hh = Math.max(0, finiteOr(hoverSize.height));
+
+	const hLeft = finiteOr(hostRect.left);
+	const hRight = finiteOr(hostRect.right, hLeft);
+	const hTop = finiteOr(hostRect.top);
+	const hBottom = finiteOr(hostRect.bottom, hTop);
+
+	const maxX = Math.max(HOVER_EDGE_MARGIN, vw - hw - HOVER_EDGE_MARGIN);
+	const rawX = (hLeft + hRight) / 2 - hw / 2;
+	const x = Math.round(Math.max(HOVER_EDGE_MARGIN, Math.min(maxX, rawX)));
+
+	const aboveY = hTop - hh - HOVER_ANCHOR_GAP;
+	const belowY = hBottom + HOVER_ANCHOR_GAP;
+	const rawY = aboveY >= HOVER_EDGE_MARGIN ? aboveY : belowY;
+
+	const maxY = Math.max(HOVER_EDGE_MARGIN, vh - hh - HOVER_EDGE_MARGIN);
+	const y = Math.round(Math.max(HOVER_EDGE_MARGIN, Math.min(maxY, rawY)));
+	return { x, y };
+}
+
+function pushInlineSegment(out: InlineSegment[], kind: InlineSegment["kind"], text: string): void {
+	if (!text) return;
+	const prev = out[out.length - 1];
+	if (prev && prev.kind === "text" && kind === "text") {
+		prev.text += text;
+		return;
+	}
+	out.push({ kind, text });
+}
+
+function appendBoldSegmentsWithInlineCode(out: InlineSegment[], inner: string): void {
+	let plainStart = 0;
+	let i = 0;
+	while (i < inner.length) {
+		if (inner[i] === "`") {
+			const close = inner.indexOf("`", i + 1);
+			if (close > i + 1) {
+				if (i > plainStart) {
+					pushInlineSegment(out, "bold", inner.slice(plainStart, i));
+				}
+				pushInlineSegment(out, "code", inner.slice(i + 1, close));
+				i = close + 1;
+				plainStart = i;
+				continue;
+			}
+		}
+		i += 1;
+	}
+	if (plainStart < inner.length) {
+		pushInlineSegment(out, "bold", inner.slice(plainStart));
+	}
+}
+
+/**
+ * Parses inline `**bold**` and `` `code` `` spans cleanly without HTML interpolation,
+ * preserving any unmatched delimiters literally as `"text"` segments.
+ */
+export function parseInlineMarkdown(line: string): InlineSegment[] {
+	if (!line) return [];
+	const out: InlineSegment[] = [];
+	let plainStart = 0;
+	let i = 0;
+	const len = line.length;
+
+	while (i < len) {
+		if (line[i] === "*" && i + 1 < len && line[i + 1] === "*") {
+			const close = line.indexOf("**", i + 2);
+			if (close > i + 2) {
+				if (i > plainStart) {
+					pushInlineSegment(out, "text", line.slice(plainStart, i));
+				}
+				appendBoldSegmentsWithInlineCode(out, line.slice(i + 2, close));
+				i = close + 2;
+				plainStart = i;
+				continue;
+			}
+		} else if (line[i] === "`") {
+			const close = line.indexOf("`", i + 1);
+			if (close > i + 1) {
+				if (i > plainStart) {
+					pushInlineSegment(out, "text", line.slice(plainStart, i));
+				}
+				pushInlineSegment(out, "code", line.slice(i + 1, close));
+				i = close + 1;
+				plainStart = i;
+				continue;
+			}
+		}
+		i += 1;
+	}
+
+	if (plainStart < len) {
+		pushInlineSegment(out, "text", line.slice(plainStart));
+	}
+	return out;
+}
+
+/**
+ * Splits a Markdown response into structured blocks (headings, bullets, nested sub-bullets,
+ * paragraphs, and blank lines) with parsed inline segments for safe DOM rendering.
+ */
+export function parseMarkdownCardBlocks(markdown: string): MarkdownBlock[] {
+	if (!markdown) return [];
+	const lines = markdown.split(/\r?\n/);
+	const blocks: MarkdownBlock[] = [];
+
+	for (const line of lines) {
+		if (line.trim().length === 0) {
+			blocks.push({ kind: "blank", segments: [] });
+			continue;
+		}
+
+		const subBulletMatch = /^(?:\t| {2,}| \t)[-*][ \t]+(.*)$/.exec(line);
+		if (subBulletMatch) {
+			blocks.push({ kind: "sub-bullet", segments: parseInlineMarkdown(subBulletMatch[1]) });
+			continue;
+		}
+
+		const bulletMatch = /^ ?[-*][ \t]+(.*)$/.exec(line);
+		if (bulletMatch) {
+			blocks.push({ kind: "bullet", segments: parseInlineMarkdown(bulletMatch[1]) });
+			continue;
+		}
+
+		const headingMatch = /^[ \t]*#{1,6}[ \t]+(.*)$/.exec(line);
+		if (headingMatch) {
+			blocks.push({ kind: "heading", segments: parseInlineMarkdown(headingMatch[1].trimStart()) });
+			continue;
+		}
+
+		blocks.push({ kind: "paragraph", segments: parseInlineMarkdown(line) });
+	}
+
+	return blocks;
+}
+
+/**
+ * Strips lightweight Markdown syntax (`# `, `- `, `* `, `**`, `` ` ``) and collapses
+ * excessive blank lines so Web Speech API never reads raw Markdown punctuation aloud.
+ */
+export function stripMarkdownForSpeech(markdown: string): string {
+	if (!markdown) return "";
+	const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+	const out: string[] = [];
+	let prevBlank = false;
+
+	for (const rawLine of lines) {
+		const trimmedStart = rawLine.replace(/^[ \t]+/, "");
+		if (trimmedStart.trim().length === 0) {
+			if (out.length > 0 && !prevBlank) {
+				out.push("");
+				prevBlank = true;
+			}
+			continue;
+		}
+
+		let content = trimmedStart;
+		const headingMatch = /^#{1,6}[ \t]+(.*)$/.exec(content);
+		if (headingMatch) {
+			content = headingMatch[1];
+		} else {
+			const bulletMatch = /^[-*•◦][ \t]+(.*)$/.exec(content);
+			if (bulletMatch) {
+				content = bulletMatch[1];
+			}
+		}
+
+		const cleaned = content.replace(/\*\*/g, "").replace(/`/g, "").trim();
+		if (cleaned.length > 0) {
+			out.push(cleaned);
+			prevBlank = false;
+		}
+	}
+
+	while (out.length > 0 && out[out.length - 1] === "") {
+		out.pop();
+	}
+	return out.join("\n").trim();
+}
+
+/**
  * Maps settings TTS rate (-5..+5) to Web Speech API utterance.rate (0.5..1.5), clamped.
  */
 export function mapTtsRateToSpeechRate(rate: number): number {
@@ -217,10 +434,28 @@ export function getCardModeTitle(mode: CardActionMode): string {
 	switch (mode) {
 		case "translate":
 			return "划词翻译";
+		case "explain":
+			return "划词解释";
 		case "summary":
 			return "划词总结";
 		case "optimize_prompt":
 			return "提示词优化";
+	}
+}
+
+/**
+ * Resolves the localized result noun for the card's bottom-right speech menu.
+ */
+export function getCardResultNoun(mode: CardActionMode): string {
+	switch (mode) {
+		case "translate":
+			return "译文";
+		case "explain":
+			return "解释";
+		case "summary":
+			return "总结";
+		case "optimize_prompt":
+			return "结果";
 	}
 }
 

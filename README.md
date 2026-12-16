@@ -1,6 +1,6 @@
 # Selection Assistant
 
-A floating selection toolbar plugin for [Obsidian](https://obsidian.md) — providing streaming AI translation (with in-place editor replacement), summary, prompt optimization, and read-aloud out of the box inside Obsidian on **Windows, macOS, and Linux desktop**, plus an **optional** user-installed Windows companion (`selection-helper.exe`) for system-wide cross-app selection, smart/long-scroll screenshots, and user-managed local Sherpa-ONNX TTS.
+A floating selection toolbar plugin for [Obsidian](https://obsidian.md) — providing streaming AI translation (with in-place editor replacement and structured word dictionary cards), explanation, summary, prompt optimization, and read-aloud out of the box inside Obsidian on **Windows, macOS, and Linux desktop**, plus an **optional** user-installed Windows companion (`selection-helper.exe`) for system-wide cross-app selection, smart/long-scroll screenshots, and user-managed local Sherpa-ONNX TTS.
 
 ---
 
@@ -9,12 +9,12 @@ A floating selection toolbar plugin for [Obsidian](https://obsidian.md) — prov
 ### 1. Built-in Mode (Default — Zero External Binaries)
 Works immediately after installing from Obsidian Community Plugins on **Windows, macOS, and Linux desktop**:
 - **Floating selection toolbar inside Obsidian**: Drag-select or double-click text in Markdown editors (Live Preview / Source), Reading View, popout windows, or text inputs — or invoke any action from the Command Palette.
-- **Draggable & collapsible toolbar**: Reorderable actions (`Copy`, `Translate`, `Read Aloud`, `Summary`, `Optimize Prompt`), 4-button default with `»` / `«` expand toggle, copy confirmation toast + auto-close, East 24 Solar Terms & West Holidays skin galleries, UI scale, font zoom, and bold/color customization.
-- **Streaming AI result card + in-place replacement**: Connects to your configured **OpenAI-compatible** (`/chat/completions`) or **Anthropic** (`/v1/messages`) endpoint with SSE streaming, automatic source language detection, smart primary/secondary target flipping, Custom Translation Prompts, and optional `SKILL.md` skills (scoped strictly to `Translate`).
-- **Built-in Read Aloud**: Uses the browser/Electron **Web Speech API** with configurable rate, volume, and a hover popup menu (`播放原文` / `播放译文`) at the bottom-right of completed cards.
+- **Draggable, collapsible & hover-paired toolbar**: Reorderable actions (`Translate`, `Copy`, `Explain`, `Read Aloud`, `Summary`, `Optimize Prompt`), 4-button default with an always-available `»` / `«` expand toggle, **per-button 90%-size hover sub-actions** (e.g., hover `Translate` → `Read Aloud`, hover `Explain` → `Summary`, hover `Copy` → `Optimize Prompt`), copy confirmation toast + auto-close, East 24 Solar Terms & West Holidays skin galleries, UI scale, font zoom, and bold/color customization.
+- **Streaming AI result card + structured word lookup**: Connects to your configured **OpenAI-compatible** (`/chat/completions`) or **Anthropic** (`/v1/messages`) endpoint with SSE streaming, automatic source language detection, smart primary/secondary target flipping, structured dictionary-card formatting for single words/technical terms (definition, part of speech, IPA, common collocations, and example sentence rendered with clean rich-text formatting), Custom Translation Prompts, and optional `SKILL.md` skills (scoped strictly to `Translate`).
+- **Built-in Read Aloud**: Uses the browser/Electron **Web Speech API** with configurable rate, volume, Markdown stripping for smooth speech, and a hover popup menu (`播放原文` / `播放译文` / `播放解释`) at the bottom-right of completed cards.
 
 ### 2. Optional Windows Global Companion (`selection-helper.exe`)
-Power users on **Windows 10 / 11 (x64)** who also want **system-wide selection outside Obsidian**, **smart / content-only / long-scroll desktop screenshots**, or **local Sherpa-ONNX CPU TTS** can manually install the optional open-source companion built from `helper/*.cs`:
+Power users on **Windows 10 / 11 (x64)** who also want **system-wide selection outside Obsidian** (including deep multi-webview Electron apps such as Antigravity 2.0), **smart / content-only / long-scroll desktop screenshots**, or **local Sherpa-ONNX CPU TTS** can manually install the optional open-source companion built from `helper/*.cs`:
 - Download `selection-helper.exe` from this repository's GitHub Releases (or build it yourself via `npm run build:helper` using Windows' built-in `.NET Framework 4.8` `csc.exe`).
 - Place it in `<YourVault>/.obsidian/plugins/selection-assistant/selection-helper.exe` (or configure its local path in **Settings → Selection Assistant → 截图与唤起**).
 - This plugin **never** automatically downloads, installs, or updates executables, DLLs, or external dependencies.
@@ -26,7 +26,7 @@ Power users on **Windows 10 / 11 (x64)** who also want **system-wide selection o
 Per Obsidian's [Developer Policies](https://docs.obsidian.md/community-directory/developer-policies):
 
 1. **Network use**:
-   - **AI translation, summary, and prompt optimization**: Selected text is sent **only after you explicitly click** an AI action or run an AI command, strictly to the **OpenAI-compatible or Anthropic API endpoint you configure** (e.g., `api.anthropic.com`, `api.openai.com`, or your own local proxy/Ollama instance).
+   - **AI translation, explanation, summary, and prompt optimization**: Selected text is sent **only after you explicitly click** an AI action or run an AI command, strictly to the **OpenAI-compatible or Anthropic API endpoint you configure** (e.g., `api.anthropic.com`, `api.openai.com`, or your own local proxy/Ollama instance).
    - **Zero telemetry & zero background network**: No analytics, no crash reporting, no automatic update checks, and no automatic dependency or model downloads.
 2. **Accessing files outside of Obsidian vaults**:
    - **Optional local `SKILL.md` rules**: Only reads user-selected Markdown skill files if you explicitly mount or scan local skill directories in **Settings → 提示词与 Skill**.

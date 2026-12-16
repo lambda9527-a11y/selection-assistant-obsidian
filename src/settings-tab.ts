@@ -1,4 +1,4 @@
-import { App, DropdownComponent, Notice, PluginSettingTab, SecretComponent, Setting, SliderComponent, TextComponent } from "obsidian";
+import { App, DropdownComponent, Notice, PluginSettingTab, SecretComponent, Setting, SliderComponent, TextComponent, ToggleComponent } from "obsidian";
 import { DEFAULT_SCREENSHOT_HOTKEY, parseHotkeySpec } from "./capture-paths.ts";
 import { ANTHROPIC_ENDPOINT, DEFAULT_CLAUDE_MODEL, DEFAULT_OPENAI_ENDPOINT, DEFAULT_OPENAI_MODEL, type Connection } from "./connection.ts";
 import type { HelperStatusSnapshot } from "./helper-bridge.ts";
@@ -22,6 +22,7 @@ import {
 import {
 	clampScale,
 	DEFAULT_BLACKLIST,
+	DEFAULT_TOOLBAR_HOVER_MAP,
 	DEFAULT_TOOLBAR_ORDER,
 	MAX_FONT_SCALE,
 	MAX_TOOLBAR_SCALE,
@@ -32,6 +33,7 @@ import {
 	normalizeProcessList,
 	normalizeSherpaSpeakerId,
 	normalizeSherpaThreads,
+	normalizeToolbarHoverMap,
 	normalizeToolbarOrder,
 	normalizeTtsEngine,
 } from "./policy.ts";
@@ -60,6 +62,7 @@ import type {
 	CustomTtsModelEntry,
 	SelectionAssistantSettings,
 	ToolbarButtonId,
+	ToolbarHoverMap,
 } from "./types.ts";
 
 interface ModelScan {
@@ -82,11 +85,12 @@ const TOOLBAR_TEXT_COLOR_PRESETS: ReadonlyArray<{ label: string; hex: string }> 
 ];
 const TOOLBAR_BUTTON_LABELS: Record<ToolbarButtonId, { icon: string; name: string }> = {
 	translate: { icon: "译", name: "翻译" },
-	summary: { icon: "≡", name: "总结" },
-	optimize_prompt: { icon: "✦", name: "提示词优化" },
-	speak: { icon: "♪", name: "朗读" },
 	copy: { icon: "⎘", name: "复制" },
 	screenshot: { icon: "⛶", name: "截图" },
+	explain: { icon: "？", name: "解释" },
+	speak: { icon: "♪", name: "朗读" },
+	summary: { icon: "≡", name: "总结" },
+	optimize_prompt: { icon: "✦", name: "提示词优化" },
 };
 const IGNORED_HOTKEY_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "OS"]);
 const NAMED_HOTKEY_KEYS = new Set(["PrintScreen", "Insert", "Home", "End", "PageUp", "PageDown"]);
@@ -129,6 +133,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	private toolbarColorSwatchBtns: Array<{ hex: string; btn: HTMLButtonElement }> = [];
 	private toolbarOrderDescEl?: HTMLElement;
 	private toolbarOrderListEl?: HTMLElement;
+	private toolbarHoverToggle?: ToggleComponent;
 	private customPromptCountEl?: HTMLElement;
 	private customSkillsSummaryEl?: HTMLElement;
 	private customSkillsListEl?: HTMLElement;
@@ -211,6 +216,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.toolbarColorSwatchBtns = [];
 		this.toolbarOrderDescEl = undefined;
 		this.toolbarOrderListEl = undefined;
+		this.toolbarHoverToggle = undefined;
 		this.customPromptCountEl = undefined;
 		this.customSkillsSummaryEl = undefined;
 		this.customSkillsListEl = undefined;
@@ -642,7 +648,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.addHelperToggle(
 			panel,
 			"启用划词助手",
-			"默认内置模式在 Obsidian 内拖选或双击文本自动弹出「翻译 / 总结 / 提示词优化 / 朗读 / 复制」浮栏（零外部依赖）；若已手动配置可选 Windows 伴生程序，则自动接管跨应用全局划词与桌面截图。",
+			"默认内置模式在 Obsidian 内拖选或双击文本自动弹出「翻译 / 复制 / 解释 / 朗读 / 总结 / 提示词优化」浮栏（零外部依赖）；若已手动配置可选 Windows 伴生程序，则自动接管跨应用全局划词与桌面截图。",
 			"enabled",
 		);
 		this.addHelperToggle(panel, "划词拖选触发", "按住鼠标左键拖动选中文本后弹出工具栏。", "dragEnabled");
@@ -800,7 +806,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		});
 		root.createDiv({
 			cls: "sa-tts-status-sub",
-			text: "Obsidian 内划词翻译、总结、提示词优化与朗读已开箱即用，无需外部程序。如需系统级跨应用划词、桌面/长图截图或本地 Sherpa-ONNX 语音，可手动安装或自行编译可选的 Windows 伴生程序（selection-helper.exe），放入插件目录或在下方指定本地路径。",
+			text: "Obsidian 内划词翻译、解释、总结、提示词优化与朗读已开箱即用，无需外部程序。如需系统级跨应用划词、桌面/长图截图或本地 Sherpa-ONNX 语音，可手动安装或自行编译可选的 Windows 伴生程序（selection-helper.exe），放入插件目录或在下方指定本地路径。",
 		});
 		if (st.state === "error" && st.lastError) {
 			root.createDiv({
@@ -1142,11 +1148,26 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		}
 		this.syncToolbarColorControls(false);
 
+		new Setting(containerEl)
+			.setName("启用按钮悬停次级选项")
+			.setDesc("鼠标悬停在工具栏主按钮上时，上方自动弹出 90% 尺寸的配对次级按钮；右侧「»」展开按钮始终保留。")
+			.addToggle((t) => {
+				this.toolbarHoverToggle = t;
+				t.setValue(s.toolbarHoverEnabled).onChange((val) => {
+					s.toolbarHoverEnabled = val;
+					this.renderToolbarOrderList();
+					this.syncOverlayAndScheduleSave();
+				});
+			});
+
 		const orderSetting = new Setting(containerEl)
 			.setName("工具栏按钮显示顺序")
 			.addButton((btn) =>
-				btn.setButtonText("恢复默认顺序").onClick(() => {
+				btn.setButtonText("恢复默认顺序与配对").onClick(() => {
 					s.toolbarOrder = [...DEFAULT_TOOLBAR_ORDER];
+					s.toolbarHoverMap = { ...DEFAULT_TOOLBAR_HOVER_MAP };
+					s.toolbarHoverEnabled = true;
+					this.toolbarHoverToggle?.setValue(true);
 					this.renderToolbarOrderList();
 					this.syncOverlayAndScheduleSave();
 				}),
@@ -1379,6 +1400,18 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		const s = this.plugin.settings;
 
 		new Setting(containerEl).setName("翻译提示词与 Skill").setHeading();
+
+		new Setting(containerEl)
+			.setName("单词 / 术语豆包词典卡片样式")
+			.setDesc(
+				"划选或双击单个英文单词/技术短语时，自动按“释义 + 词性 + 音标 + 常见搭配 + 例句”的词典卡片结构输出（句子与段落仍保持流畅直译并支持替换原文）。",
+			)
+			.addToggle((t) =>
+				t.setValue(s.wordDictionaryCardEnabled).onChange((val) => {
+					s.wordDictionaryCardEnabled = val;
+					void this.plugin.saveSettings();
+				}),
+			);
 
 		let promptArea: HTMLTextAreaElement | undefined;
 		const applyPrompt = (next: string, syncTextarea = true) => {
@@ -2630,10 +2663,17 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	}
 
 	private formatToolbarOrderDesc(): string {
-		const order = normalizeToolbarOrder(this.plugin.settings.toolbarOrder);
+		const s = this.plugin.settings;
+		const order = normalizeToolbarOrder(s.toolbarOrder);
+		const hoverMap = normalizeToolbarHoverMap(s.toolbarHoverMap);
+		const formatVisibleBtn = (id: ToolbarButtonId): string => {
+			const name = TOOLBAR_BUTTON_LABELS[id].name;
+			const paired = s.toolbarHoverEnabled ? hoverMap[id] : undefined;
+			return paired ? `${name}(悬停:${TOOLBAR_BUTTON_LABELS[paired].name})` : name;
+		};
 		const visible = order
 			.slice(0, MAX_VISIBLE_TOOLBAR_BUTTONS)
-			.map((id) => TOOLBAR_BUTTON_LABELS[id].name)
+			.map(formatVisibleBtn)
 			.join(" → ");
 		const overflow = order
 			.slice(MAX_VISIBLE_TOOLBAR_BUTTONS)
@@ -2650,7 +2690,9 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		if (!root) return;
 		const s = this.plugin.settings;
 		const order = normalizeToolbarOrder(s.toolbarOrder);
+		const hoverMap = normalizeToolbarHoverMap(s.toolbarHoverMap);
 		s.toolbarOrder = order;
+		s.toolbarHoverMap = hoverMap;
 		this.toolbarOrderDescEl?.setText(this.formatToolbarOrderDesc());
 		root.empty();
 
@@ -2684,6 +2726,61 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			if (isOverflow) {
 				itemEl.createSpan({ cls: "sa-order-fold-tag", text: "折叠" });
 			}
+
+			const hoverWrap = itemEl.createSpan({
+				cls: s.toolbarHoverEnabled ? "sa-order-hover-wrap" : "sa-order-hover-wrap is-disabled",
+			});
+			hoverWrap.createSpan({ cls: "sa-order-hover-label", text: "悬停" });
+			const hoverSelect = hoverWrap.createEl("select", {
+				cls: "sa-order-hover-select",
+				attr: {
+					"aria-label": `「${meta.name}」悬停次级按钮`,
+					title: s.toolbarHoverEnabled
+						? `设置鼠标悬停在「${meta.name}」上方弹出的次级按钮`
+						: "开启「启用按钮悬停次级选项」后生效",
+				},
+			});
+			hoverSelect.disabled = !s.toolbarHoverEnabled;
+			const noneOpt = hoverSelect.createEl("option", { text: "无" });
+			noneOpt.value = "";
+			for (const optId of DEFAULT_TOOLBAR_ORDER) {
+				if (optId === id) continue;
+				const opt = hoverSelect.createEl("option", { text: TOOLBAR_BUTTON_LABELS[optId].name });
+				opt.value = optId;
+			}
+			hoverSelect.value = hoverMap[id] ?? "";
+
+			const stopEvt = (ev: Event) => {
+				ev.stopPropagation();
+			};
+			hoverWrap.addEventListener("mouseenter", () => {
+				itemEl.draggable = false;
+			});
+			hoverWrap.addEventListener("mouseleave", () => {
+				itemEl.draggable = true;
+			});
+			hoverWrap.addEventListener("mousedown", stopEvt);
+			hoverWrap.addEventListener("pointerdown", stopEvt);
+			hoverWrap.addEventListener("dragstart", (ev) => {
+				ev.preventDefault();
+				ev.stopPropagation();
+			});
+			hoverSelect.addEventListener("dragstart", (ev) => {
+				ev.preventDefault();
+				ev.stopPropagation();
+			});
+			hoverSelect.addEventListener("change", () => {
+				const chosen = hoverSelect.value as ToolbarButtonId | "";
+				const nextMap: ToolbarHoverMap = { ...normalizeToolbarHoverMap(s.toolbarHoverMap) };
+				if (!chosen) {
+					delete nextMap[id];
+				} else {
+					nextMap[id] = chosen;
+				}
+				s.toolbarHoverMap = normalizeToolbarHoverMap(nextMap);
+				this.toolbarOrderDescEl?.setText(this.formatToolbarOrderDesc());
+				this.syncOverlayAndScheduleSave();
+			});
 
 			const actionsEl = itemEl.createDiv({ cls: "sa-order-actions" });
 			const addMoveBtn = (dir: "left" | "right") => {
@@ -2724,6 +2821,16 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			}
 
 			itemEl.addEventListener("dragstart", (ev) => {
+				const targetNode =
+					ev.target !== null && typeof ev.target === "object" && "nodeType" in ev.target
+						? (ev.target as Node)
+						: null;
+				const targetEl =
+					targetNode?.nodeType === 1 ? (targetNode as Element) : (targetNode?.parentElement ?? null);
+				if (targetEl?.closest(".sa-order-hover-wrap, select, button")) {
+					ev.preventDefault();
+					return;
+				}
 				draggingId = id;
 				itemEl.addClass("is-dragging");
 				ev.dataTransfer?.setData("text/plain", id);

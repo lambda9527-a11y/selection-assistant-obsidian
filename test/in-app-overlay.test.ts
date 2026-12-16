@@ -3,14 +3,20 @@ import { describe, it } from "node:test";
 import {
 	BUILTIN_TOOLBAR_META,
 	clampDraggedPosition,
+	clampHoverPillPosition,
 	clampOverlayPosition,
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
+	getCardResultNoun,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
+	parseInlineMarkdown,
+	parseMarkdownCardBlocks,
 	pickWebSpeechLang,
+	resolveBuiltInHoverSubAction,
 	resolveInAppSkinCssVars,
 	splitCollapsibleButtons,
+	stripMarkdownForSpeech,
 	type BuiltInToolbarButtonId,
 } from "../src/in-app-overlay-utils.ts";
 import { DEFAULT_SETTINGS } from "../src/policy.ts";
@@ -22,14 +28,20 @@ describe("in-app overlay toolbar button normalization and collapsing", () => {
 		const order: ToolbarButtonId[] = ["copy", "screenshot", "translate", "copy", "speak"];
 		const result = getBuiltInToolbarButtons(order);
 
-		assert.deepEqual(result, ["copy", "translate", "speak", "summary", "optimize_prompt"]);
+		assert.deepEqual(result, ["copy", "translate", "speak", "explain", "summary", "optimize_prompt"]);
 		assert.equal(result.includes("screenshot"), false);
 		assert.equal(new Set(result).size, result.length);
 	});
 
-	it("backfills all built-in buttons and provides metadata for each", () => {
+	it("backfills all 6 built-in buttons and provides metadata for each", () => {
 		const buttons = getBuiltInToolbarButtons([]);
-		assert.deepEqual(buttons, ["translate", "summary", "optimize_prompt", "speak", "copy"]);
+		assert.deepEqual(buttons, ["translate", "copy", "explain", "speak", "summary", "optimize_prompt"]);
+		assert.equal(buttons.length, 6);
+		assert.deepEqual(BUILTIN_TOOLBAR_META.explain, {
+			icon: "？",
+			label: "解释",
+			ariaLabel: "解释选中文本",
+		});
 
 		for (const id of buttons) {
 			const meta = BUILTIN_TOOLBAR_META[id as BuiltInToolbarButtonId];
@@ -40,19 +52,19 @@ describe("in-app overlay toolbar button normalization and collapsing", () => {
 		}
 	});
 
-	it("splits buttons into primary (default max 4) and overflow", () => {
+	it("splits 6 built-in buttons into primary (default max 4) and overflow", () => {
 		const buttons = getBuiltInToolbarButtons(DEFAULT_SETTINGS.toolbarOrder);
 		const split = splitCollapsibleButtons(buttons);
-		assert.deepEqual(split.primary, ["translate", "summary", "optimize_prompt", "speak"]);
-		assert.deepEqual(split.overflow, ["copy"]);
+		assert.deepEqual(split.primary, ["translate", "copy", "explain", "speak"]);
+		assert.deepEqual(split.overflow, ["summary", "optimize_prompt"]);
 
 		const noOverflow = splitCollapsibleButtons(["translate", "copy"], 4);
 		assert.deepEqual(noOverflow.primary, ["translate", "copy"]);
 		assert.deepEqual(noOverflow.overflow, []);
 
 		const customLimit = splitCollapsibleButtons(buttons, 2);
-		assert.deepEqual(customLimit.primary, ["translate", "summary"]);
-		assert.deepEqual(customLimit.overflow, ["optimize_prompt", "speak", "copy"]);
+		assert.deepEqual(customLimit.primary, ["translate", "copy"]);
+		assert.deepEqual(customLimit.overflow, ["explain", "speak", "summary", "optimize_prompt"]);
 
 		const zeroLimit = splitCollapsibleButtons(buttons, 0);
 		assert.deepEqual(zeroLimit.primary, []);
@@ -184,10 +196,16 @@ describe("Web Speech API parameter mapping helpers", () => {
 });
 
 describe("in-app overlay mode titles and skin CSS variable resolution", () => {
-	it("returns localized titles for all card action modes", () => {
+	it("returns localized titles and result nouns for all card action modes", () => {
 		assert.equal(getCardModeTitle("translate"), "划词翻译");
+		assert.equal(getCardModeTitle("explain"), "划词解释");
 		assert.equal(getCardModeTitle("summary"), "划词总结");
 		assert.equal(getCardModeTitle("optimize_prompt"), "提示词优化");
+
+		assert.equal(getCardResultNoun("translate"), "译文");
+		assert.equal(getCardResultNoun("explain"), "解释");
+		assert.equal(getCardResultNoun("summary"), "总结");
+		assert.equal(getCardResultNoun("optimize_prompt"), "结果");
 	});
 
 	it("resolves Obsidian theme variables for default skin and respects scale/weight/color", () => {
@@ -243,5 +261,197 @@ describe("in-app overlay mode titles and skin CSS variable resolution", () => {
 		assert.equal(westVars["--sa-bg"], westPreset.colors.surfaceTop);
 		assert.equal(westVars["--sa-accent"], westPreset.colors.accentBg);
 		assert.equal(westVars["--sa-text"], westPreset.colors.textPrimary);
+	});
+});
+
+describe("built-in hover sub-action resolution and positioning", () => {
+	it("resolves default hover pairings and respects toolbarHoverEnabled", () => {
+		assert.equal(resolveBuiltInHoverSubAction("translate", DEFAULT_SETTINGS), "speak");
+		assert.equal(resolveBuiltInHoverSubAction("explain", DEFAULT_SETTINGS), "summary");
+		assert.equal(resolveBuiltInHoverSubAction("copy", DEFAULT_SETTINGS), "optimize_prompt");
+		assert.equal(resolveBuiltInHoverSubAction("speak", DEFAULT_SETTINGS), null);
+
+		const disabled = { ...DEFAULT_SETTINGS, toolbarHoverEnabled: false };
+		assert.equal(resolveBuiltInHoverSubAction("translate", disabled), null);
+		assert.equal(resolveBuiltInHoverSubAction("explain", disabled), null);
+	});
+
+	it("filters out screenshot, self-pairings, and invalid entries cleanly", () => {
+		const settings = {
+			toolbarHoverEnabled: true,
+			toolbarHoverMap: {
+				translate: "screenshot" as ToolbarButtonId,
+				copy: "copy" as ToolbarButtonId,
+				explain: "summary" as ToolbarButtonId,
+			},
+		};
+		assert.equal(resolveBuiltInHoverSubAction("translate", settings), null);
+		assert.equal(resolveBuiltInHoverSubAction("copy", settings), null);
+		assert.equal(resolveBuiltInHoverSubAction("explain", settings), "summary");
+		assert.equal(resolveBuiltInHoverSubAction("summary", settings), null);
+	});
+
+	it("positions hover pill centered 4px above host and flips 4px below near top edge", () => {
+		const viewport = { width: 1200, height: 800 };
+
+		const above = clampHoverPillPosition(
+			{ left: 400, top: 100, right: 480, bottom: 130 },
+			{ width: 64, height: 28 },
+			viewport,
+		);
+		assert.deepEqual(above, { x: 408, y: 68 });
+
+		const flippedBelow = clampHoverPillPosition(
+			{ left: 400, top: 24, right: 480, bottom: 54 },
+			{ width: 64, height: 28 },
+			viewport,
+		);
+		assert.deepEqual(flippedBelow, { x: 408, y: 58 });
+	});
+
+	it("clamps hover pill coordinates within 6px viewport margins on all edges", () => {
+		const viewport = { width: 1000, height: 600 };
+
+		const leftClamped = clampHoverPillPosition(
+			{ left: 0, top: 100, right: 20, bottom: 130 },
+			{ width: 80, height: 28 },
+			viewport,
+		);
+		assert.deepEqual(leftClamped, { x: 6, y: 68 });
+
+		const rightClamped = clampHoverPillPosition(
+			{ left: 970, top: 100, right: 998, bottom: 130 },
+			{ width: 80, height: 28 },
+			viewport,
+		);
+		assert.deepEqual(rightClamped, { x: 914, y: 68 });
+
+		const bottomClamped = clampHoverPillPosition(
+			{ left: 400, top: 12, right: 460, bottom: 590 },
+			{ width: 70, height: 30 },
+			viewport,
+		);
+		assert.deepEqual(bottomClamped, { x: 395, y: 564 });
+
+		const oversized = clampHoverPillPosition(
+			{ left: 50, top: 50, right: 100, bottom: 80 },
+			{ width: 500, height: 400 },
+			{ width: 200, height: 150 },
+		);
+		assert.deepEqual(oversized, { x: 6, y: 6 });
+	});
+});
+
+describe("Markdown card block parser and speech stripper", () => {
+	it("parses bold and inline code segments while preserving unmatched markers literally", () => {
+		assert.deepEqual(parseInlineMarkdown(""), []);
+		assert.deepEqual(parseInlineMarkdown("plain text"), [{ kind: "text", text: "plain text" }]);
+		assert.deepEqual(parseInlineMarkdown("**词性**：`n.` / `v.`"), [
+			{ kind: "bold", text: "词性" },
+			{ kind: "text", text: "：" },
+			{ kind: "code", text: "n." },
+			{ kind: "text", text: " / " },
+			{ kind: "code", text: "v." },
+		]);
+		assert.deepEqual(parseInlineMarkdown("unmatched **bold and `code"), [
+			{ kind: "text", text: "unmatched **bold and `code" },
+		]);
+		assert.deepEqual(parseInlineMarkdown("`**literal**` and **bold `code`**"), [
+			{ kind: "code", text: "**literal**" },
+			{ kind: "text", text: " and " },
+			{ kind: "bold", text: "bold " },
+			{ kind: "code", text: "code" },
+		]);
+	});
+
+	it("parses headings, top-level bullets, nested sub-bullets, blank lines, and paragraphs", () => {
+		assert.deepEqual(parseMarkdownCardBlocks(""), []);
+
+		const sample = [
+			"## 核心概念",
+			"“debounce”最常见的意思是**防抖**，常用于高频事件节流。",
+			"- **词性**：动词 (v.) / 名词 (n.)",
+			" * **常见搭配**：",
+			"    - `debounce(fn, 300)`（延迟 300ms 触发）",
+			"\t- input **debouncing**（输入防抖）",
+			"",
+			"总结完毕。",
+		].join("\r\n");
+
+		const blocks = parseMarkdownCardBlocks(sample);
+		assert.deepEqual(blocks, [
+			{ kind: "heading", segments: [{ kind: "text", text: "核心概念" }] },
+			{
+				kind: "paragraph",
+				segments: [
+					{ kind: "text", text: "“debounce”最常见的意思是" },
+					{ kind: "bold", text: "防抖" },
+					{ kind: "text", text: "，常用于高频事件节流。" },
+				],
+			},
+			{
+				kind: "bullet",
+				segments: [
+					{ kind: "bold", text: "词性" },
+					{ kind: "text", text: "：动词 (v.) / 名词 (n.)" },
+				],
+			},
+			{
+				kind: "bullet",
+				segments: [
+					{ kind: "bold", text: "常见搭配" },
+					{ kind: "text", text: "：" },
+				],
+			},
+			{
+				kind: "sub-bullet",
+				segments: [
+					{ kind: "code", text: "debounce(fn, 300)" },
+					{ kind: "text", text: "（延迟 300ms 触发）" },
+				],
+			},
+			{
+				kind: "sub-bullet",
+				segments: [
+					{ kind: "text", text: "input " },
+					{ kind: "bold", text: "debouncing" },
+					{ kind: "text", text: "（输入防抖）" },
+				],
+			},
+			{ kind: "blank", segments: [] },
+			{ kind: "paragraph", segments: [{ kind: "text", text: "总结完毕。" }] },
+		]);
+	});
+
+	it("strips Markdown markers and collapses excessive blank lines for clean TTS playback", () => {
+		assert.equal(stripMarkdownForSpeech(""), "");
+
+		const raw = [
+			"",
+			"### 术语解释",
+			"",
+			"",
+			"- **定义**：`Promise` 表示异步操作的最终结果。",
+			"    - *常见用法*：配合 `async` / `await` 使用",
+			"  * **注意**：避免未捕获的 rejection",
+			"",
+			"",
+			"",
+			"结束说明。",
+			"",
+		].join("\r\n");
+
+		assert.equal(
+			stripMarkdownForSpeech(raw),
+			[
+				"术语解释",
+				"",
+				"定义：Promise 表示异步操作的最终结果。",
+				"*常见用法*：配合 async / await 使用",
+				"注意：避免未捕获的 rejection",
+				"",
+				"结束说明。",
+			].join("\n"),
+		);
 	});
 });

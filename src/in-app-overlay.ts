@@ -6,17 +6,25 @@ import { MAX_VISIBLE_TOOLBAR_BUTTONS } from "./policy.ts";
 import {
 	BUILTIN_TOOLBAR_META,
 	clampDraggedPosition,
+	clampHoverPillPosition,
 	clampOverlayPosition,
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
+	getCardResultNoun,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
+	parseInlineMarkdown,
+	parseMarkdownCardBlocks,
 	pickWebSpeechLang,
+	resolveBuiltInHoverSubAction,
 	resolveInAppSkinCssVars,
 	splitCollapsibleButtons,
+	stripMarkdownForSpeech,
 	type AnchorBox,
 	type BuiltInToolbarButtonId,
 	type InAppSpeechTarget,
+	type InlineSegment,
+	type MarkdownBlock,
 	type Point2D,
 	type SizeBox,
 } from "./in-app-overlay-utils.ts";
@@ -25,17 +33,25 @@ import type { CardActionMode, SelectionAssistantSettings, ToolbarButtonId } from
 export {
 	BUILTIN_TOOLBAR_META,
 	clampDraggedPosition,
+	clampHoverPillPosition,
 	clampOverlayPosition,
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
+	getCardResultNoun,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
+	parseInlineMarkdown,
+	parseMarkdownCardBlocks,
 	pickWebSpeechLang,
+	resolveBuiltInHoverSubAction,
 	resolveInAppSkinCssVars,
 	splitCollapsibleButtons,
+	stripMarkdownForSpeech,
 	type AnchorBox,
 	type BuiltInToolbarButtonId,
 	type InAppSpeechTarget,
+	type InlineSegment,
+	type MarkdownBlock,
 	type Point2D,
 	type SizeBox,
 };
@@ -98,6 +114,8 @@ const PILL_GRIP_DRAG_THRESHOLD_PX = 2;
 const PILL_COPY_FEEDBACK_MS = 500;
 const CARD_COPY_FEEDBACK_MS = 900;
 const SPEAK_MENU_LEAVE_DEBOUNCE_MS = 150;
+const HOVER_OPEN_DELAY_MS = 120;
+const HOVER_CLOSE_DELAY_MS = 120;
 
 function clearManagedTimer(timer: ManagedTimer | null): null {
 	if (timer) {
@@ -124,7 +142,87 @@ function isBuiltInButtonId(id: ToolbarButtonId): id is BuiltInToolbarButtonId {
 }
 
 function isCardActionMode(id: BuiltInToolbarButtonId): id is CardActionMode {
-	return id === "translate" || id === "summary" || id === "optimize_prompt";
+	return id === "translate" || id === "explain" || id === "summary" || id === "optimize_prompt";
+}
+
+function getCardRunningStatus(mode: CardActionMode): string {
+	switch (mode) {
+		case "translate":
+			return "翻译中…";
+		case "explain":
+			return "解释中…";
+		case "summary":
+			return "总结中…";
+		case "optimize_prompt":
+			return "优化中…";
+	}
+}
+
+function getCardTruncatedStatus(mode: CardActionMode): string {
+	switch (mode) {
+		case "translate":
+			return "译文被截断";
+		case "explain":
+			return "解释被截断";
+		case "summary":
+			return "总结被截断";
+		case "optimize_prompt":
+			return "结果被截断";
+	}
+}
+
+function appendInlineMarkdownSegments(parent: HTMLElement, segments: readonly InlineSegment[]): void {
+	for (const seg of segments) {
+		if (!seg.text) continue;
+		if (seg.kind === "bold") {
+			parent.createEl("strong", { cls: "sa-md-bold", text: seg.text });
+		} else if (seg.kind === "code") {
+			parent.createEl("code", { cls: "sa-md-code", text: seg.text });
+		} else {
+			parent.createSpan({ text: seg.text });
+		}
+	}
+}
+
+function renderMarkdownCardBody(containerEl: HTMLElement, markdown: string): void {
+	containerEl.empty();
+	const blocks = parseMarkdownCardBlocks(markdown);
+	let prevKind: MarkdownBlock["kind"] | null = null;
+
+	for (const block of blocks) {
+		if (block.kind === "blank") {
+			if (prevKind !== null && prevKind !== "blank") {
+				containerEl.createDiv({ cls: "sa-md-spacer" });
+			}
+			prevKind = "blank";
+			continue;
+		}
+
+		if (block.kind === "heading") {
+			const headingEl = containerEl.createDiv({ cls: "sa-md-heading" });
+			appendInlineMarkdownSegments(headingEl, block.segments);
+		} else if (block.kind === "bullet" || block.kind === "sub-bullet") {
+			const isSub = block.kind === "sub-bullet";
+			const cls = isSub
+				? "sa-md-sub-bullet"
+				: prevKind === "paragraph"
+					? "sa-md-bullet is-after-lead"
+					: "sa-md-bullet";
+			const row = containerEl.createDiv({ cls });
+			row.createSpan({
+				cls: "sa-md-bullet-marker",
+				text: isSub ? "◦" : "•",
+				attr: { "aria-hidden": "true" },
+			});
+			const contentEl = row.createSpan({ cls: "sa-md-bullet-content" });
+			appendInlineMarkdownSegments(contentEl, block.segments);
+		} else {
+			const paraEl = containerEl.createDiv({ cls: "sa-md-p" });
+			appendInlineMarkdownSegments(paraEl, block.segments);
+		}
+
+		prevKind = block.kind;
+	}
 }
 
 function getDefaultActiveWindow(): Window {
@@ -347,14 +445,30 @@ export class InAppOverlayManager {
 	private pillOverflowEl: HTMLDivElement | null = null;
 	private pillMoreBtnEl: HTMLButtonElement | null = null;
 	private readonly pillActionButtons = new Map<BuiltInToolbarButtonId, HTMLButtonElement>();
+	private pillPrimaryIds: BuiltInToolbarButtonId[] = [];
 	private pillVisible = false;
 	private pillExpanded = false;
+	private pillDragging = false;
+	private pillPreviewMode = false;
 	private pillPos: Point2D = { x: 0, y: 0 };
 	private suppressNextPillClick = false;
+
+	// 90%-size floating hover sub-action pill DOM refs & state
+	private hoverPillEl: HTMLDivElement | null = null;
+	private hoverPillBtnEl: HTMLButtonElement | null = null;
+	private hoverPillVisible = false;
+	private hoverActiveHostId: BuiltInToolbarButtonId | null = null;
+	private hoverActiveSubId: BuiltInToolbarButtonId | null = null;
+	private hoverPendingHostId: BuiltInToolbarButtonId | null = null;
+	private hoverPinnedForSpeaking = false;
+	private hoverPinnedForCopyToast = false;
+	private hoverCopyHostId: BuiltInToolbarButtonId | null = null;
+	private hoverCorridorCleanup: (() => void) | null = null;
 
 	// Streaming AI result card DOM refs
 	private cardEl: HTMLDivElement | null = null;
 	private cardTitleEl: HTMLSpanElement | null = null;
+	private cardHeaderStatusEl: HTMLSpanElement | null = null;
 	private cardLangSelectEl: HTMLSelectElement | null = null;
 	private cardBodyEl: HTMLDivElement | null = null;
 	private cardStatusEl: HTMLDivElement | null = null;
@@ -393,6 +507,8 @@ export class InAppOverlayManager {
 	private cardCopyTimer: ManagedTimer | null = null;
 	private speakMenuHideTimer: ManagedTimer | null = null;
 	private clickSuppressTimer: ManagedTimer | null = null;
+	private hoverOpenTimer: ManagedTimer | null = null;
+	private hoverCloseTimer: ManagedTimer | null = null;
 
 	constructor(host: InAppOverlayHost) {
 		this.host = host;
@@ -426,7 +542,12 @@ export class InAppOverlayManager {
 			});
 
 			if (!insideOverlay && (this.pillVisible || this.cardVisible)) {
-				this.dismissFromOutsideInteraction();
+				const insideSettingsPreview = Boolean(
+					this.pillPreviewMode && asHtmlElement(asEventNode(ev.target))?.closest(".sa-settings-root"),
+				);
+				if (!insideSettingsPreview) {
+					this.dismissFromOutsideInteraction();
+				}
 			}
 		};
 
@@ -436,6 +557,7 @@ export class InAppOverlayManager {
 
 			if (ev.button !== 0) return;
 			if (down?.startedInsideOverlay || this.isEventInsideOverlay(ev)) return;
+			if (this.pillPreviewMode && asHtmlElement(asEventNode(ev.target))?.closest(".sa-settings-root")) return;
 
 			const settings = this.host.getSettings();
 			if (!settings.enabled) return;
@@ -464,6 +586,7 @@ export class InAppOverlayManager {
 		const onDblClick = (ev: MouseEvent) => {
 			if (ev.button !== 0) return;
 			if (this.isEventInsideOverlay(ev)) return;
+			if (this.pillPreviewMode && asHtmlElement(asEventNode(ev.target))?.closest(".sa-settings-root")) return;
 
 			const settings = this.host.getSettings();
 			if (!settings.enabled || !settings.dblClickEnabled) return;
@@ -490,9 +613,22 @@ export class InAppOverlayManager {
 		};
 
 		const onScroll = (ev: Event) => {
-			if (!this.pillVisible) return;
+			if (!this.pillVisible && !this.hoverPillVisible) return;
 			if (this.isEventInsideOverlay(ev)) return;
+			if (this.pillPreviewMode) {
+				this.closeHoverPill(true);
+				return;
+			}
 			this.hidePill();
+		};
+
+		const onWheel = (ev: Event) => {
+			if (!this.hoverPillVisible && !this.hoverOpenTimer && !this.hoverCloseTimer) return;
+			const node = asEventNode(ev.target);
+			if (node && this.cardEl?.contains(node)) return;
+			if (!this.hoverPinnedForSpeaking && !this.hoverPinnedForCopyToast) {
+				this.closeHoverPill(true);
+			}
 		};
 
 		doc.addEventListener("mousedown", onMouseDown, true);
@@ -500,6 +636,7 @@ export class InAppOverlayManager {
 		doc.addEventListener("dblclick", onDblClick);
 		doc.addEventListener("keydown", onKeyDown, true);
 		win.addEventListener("scroll", onScroll, true);
+		win.addEventListener("wheel", onWheel, { capture: true, passive: true });
 
 		const cleanup = () => {
 			doc.removeEventListener("mousedown", onMouseDown, true);
@@ -507,8 +644,12 @@ export class InAppOverlayManager {
 			doc.removeEventListener("dblclick", onDblClick);
 			doc.removeEventListener("keydown", onKeyDown, true);
 			win.removeEventListener("scroll", onScroll, true);
+			win.removeEventListener("wheel", onWheel, true);
 			this.pointerState.delete(win);
 			this.attachedWindows.delete(win);
+			if (this.probeTimer?.win === win) {
+				this.probeTimer = clearManagedTimer(this.probeTimer);
+			}
 			this.speech.stopIfWindow(win);
 			if (this.activeOverlayWin === win) {
 				if (this.cardVisible) {
@@ -525,21 +666,135 @@ export class InAppOverlayManager {
 	}
 
 	refreshAppearance(): void {
-		const cssVars = resolveInAppSkinCssVars(this.host.getSettings(), this.host.isDarkTheme());
+		const settings = this.host.getSettings();
+		const cssVars = resolveInAppSkinCssVars(settings, this.host.isDarkTheme());
+		if (this.hoverPillEl) {
+			this.hoverPillEl.setCssProps(cssVars);
+		}
 		if (this.pillEl) {
 			this.pillEl.setCssProps(cssVars);
 			if (this.pillVisible) {
+				const prevHost = this.hoverActiveHostId;
+				const wasHoverVisible = this.hoverPillVisible;
+				const wasPinnedSpeaking = this.hoverPinnedForSpeaking;
+				const wasPinnedCopy = this.hoverPinnedForCopyToast;
+
 				this.renderPillButtons();
-				this.syncSpeechButtonStates();
 				this.reclampPillInViewport();
+
+				if (!settings.toolbarHoverEnabled || this.pillExpanded) {
+					this.closeHoverPill(true);
+				} else if (wasHoverVisible && !wasPinnedSpeaking && !wasPinnedCopy && prevHost) {
+					const nextSub = this.pillPrimaryIds.includes(prevHost)
+						? resolveBuiltInHoverSubAction(prevHost, settings)
+						: null;
+					if (nextSub) {
+						this.showHoverPillForHost(prevHost, nextSub);
+					} else {
+						this.closeHoverPill(true);
+					}
+				}
+				this.syncSpeechButtonStates();
+				this.repositionActiveHoverPill();
 			}
 		}
 		if (this.cardEl) {
 			this.cardEl.setCssProps(cssVars);
 			if (this.cardVisible) {
+				if (this.pillPreviewMode && this.cardTextEl) {
+					this.resultText = this.buildPreviewMarkdown(settings);
+					renderMarkdownCardBody(this.cardTextEl, this.resultText);
+				}
 				this.reclampCardInViewport();
 			}
 		}
+	}
+
+	showPreview(): void {
+		const win = this.resolveTargetWindow();
+		this.dismissAll();
+		this.speech.stop();
+		this.ensureOverlayMounted(win);
+		if (!this.pillEl || !this.cardEl || !this.cardTitleEl || !this.cardTextEl) return;
+
+		this.pillPreviewMode = true;
+		const settings = this.host.getSettings();
+		const target = getLanguage(settings.primaryTargetLanguage);
+		const cssVars = resolveInAppSkinCssVars(settings, this.host.isDarkTheme());
+
+		this.cardMode = "translate";
+		this.cardEditable = false;
+		this.cardState = "done";
+		this.sourceText = "";
+		this.sourceLangCode = "en";
+		this.targetLangCode = target?.code ?? "zh-Hans";
+		this.resultText = this.buildPreviewMarkdown(settings);
+
+		const title = getCardModeTitle("translate");
+		this.cardTitleEl.setText(title);
+		this.cardEl.setAttr("aria-label", title);
+		if (this.cardHeaderStatusEl) {
+			this.cardHeaderStatusEl.setText("预览");
+			this.cardHeaderStatusEl.removeClass("is-hidden", "is-error");
+		}
+		this.populateLanguageSelect("translate", this.targetLangCode, target?.label ?? "简体中文");
+		this.cardStatusEl?.addClass("is-hidden");
+		this.cardErrorEl?.addClass("is-hidden");
+		this.cardNoteEl?.addClass("is-hidden");
+		renderMarkdownCardBody(this.cardTextEl, this.resultText);
+		this.cardTextEl.removeClass("is-hidden");
+
+		this.resetCardCopyButton();
+		if (this.cardCopyBtnEl) {
+			this.cardCopyBtnEl.disabled = false;
+		}
+		this.cardReplaceBtnEl?.addClass("is-hidden");
+		this.cardSpeakWrapEl?.addClass("is-hidden");
+		this.closeSpeakMenuImmediate();
+
+		this.cardEl.setCssProps(cssVars);
+		this.cardEl.addClass("is-visible");
+		this.cardVisible = true;
+
+		const cardRect = this.cardEl.getBoundingClientRect();
+		const cardSize: SizeBox = {
+			width: cardRect.width > 0 ? cardRect.width : 380,
+			height: cardRect.height > 0 ? cardRect.height : 200,
+		};
+		const defaultCardX = Math.max(12, win.innerWidth - cardSize.width - 36);
+		const defaultCardY = Math.max(84, Math.round(win.innerHeight * 0.22));
+		this.cardPos = clampDraggedPosition(defaultCardX, defaultCardY, cardSize, {
+			width: win.innerWidth,
+			height: win.innerHeight,
+		});
+		this.cardHasManualPos = true;
+		this.applyCardPosition(this.cardPos);
+
+		this.pillExpanded = false;
+		this.renderPillButtons();
+		this.pillEl.setCssProps(cssVars);
+		this.hoverPillEl?.setCssProps(cssVars);
+		this.pillEl.addClass("is-visible");
+		this.pillVisible = true;
+
+		const pillRect = this.pillEl.getBoundingClientRect();
+		const pillSize: SizeBox = {
+			width: pillRect.width > 0 ? pillRect.width : 280,
+			height: pillRect.height > 0 ? pillRect.height : 36,
+		};
+		this.pillPos = clampOverlayPosition(
+			{
+				left: this.cardPos.x,
+				top: this.cardPos.y,
+				right: this.cardPos.x + cardSize.width,
+				bottom: this.cardPos.y + cardSize.height,
+			},
+			pillSize,
+			{ width: win.innerWidth, height: win.innerHeight },
+			true,
+		);
+		this.applyPillPosition(this.pillPos);
+		this.syncSpeechButtonStates();
 	}
 
 	triggerFromCommand(mode: CardActionMode | "speak"): boolean {
@@ -586,6 +841,7 @@ export class InAppOverlayManager {
 	beginCardStream(info: BeginCardStreamInfo): void {
 		const reuseActiveWin = (this.pillVisible || this.cardVisible) && this.activeOverlayWin && this.activeOverlayWin.document;
 		const win = reuseActiveWin && this.activeOverlayWin ? this.activeOverlayWin : this.resolveTargetWindow();
+		this.pillPreviewMode = false;
 		this.hidePill();
 		this.speech.stop();
 		this.cardCopyTimer = clearManagedTimer(this.cardCopyTimer);
@@ -609,16 +865,21 @@ export class InAppOverlayManager {
 		this.targetLangCode = info.targetLangCode;
 
 		const title = getCardModeTitle(info.mode);
+		const runningStatus = getCardRunningStatus(info.mode);
 		this.cardTitleEl.setText(title);
 		this.cardEl.setAttr("aria-label", title);
+		if (this.cardHeaderStatusEl) {
+			this.cardHeaderStatusEl.setText(runningStatus);
+			this.cardHeaderStatusEl.removeClass("is-hidden", "is-error");
+		}
 
 		this.populateLanguageSelect(info.mode, info.targetLangCode, info.targetLangLabel);
 
-		this.cardStatusTextEl.setText("正在思考…");
+		this.cardStatusTextEl.setText(runningStatus);
 		this.cardStatusEl.removeClass("is-hidden");
 
 		if (this.cardTextEl) {
-			this.cardTextEl.setText("");
+			this.cardTextEl.empty();
 			this.cardTextEl.addClass("is-hidden");
 		}
 		if (this.cardErrorEl) {
@@ -678,17 +939,25 @@ export class InAppOverlayManager {
 		}
 		this.cardStatusTextEl.setText(clean);
 		this.cardStatusEl.removeClass("is-hidden");
+		if (this.cardHeaderStatusEl) {
+			this.cardHeaderStatusEl.setText(clean);
+			this.cardHeaderStatusEl.removeClass("is-hidden", "is-error");
+		}
 	}
 
 	appendCardDelta(delta: string): void {
 		if (!this.cardVisible || this.cardState !== "streaming" || !delta) return;
 		this.resultText += delta;
 		if (this.cardTextEl) {
-			this.cardTextEl.setText(this.resultText);
+			renderMarkdownCardBody(this.cardTextEl, this.resultText);
 			this.cardTextEl.removeClass("is-hidden");
 		}
 		if (this.cardStatusEl && this.resultText.trim().length > 0) {
 			this.cardStatusEl.addClass("is-hidden");
+		}
+		if (this.cardHeaderStatusEl && this.resultText.trim().length > 0) {
+			this.cardHeaderStatusEl.setText(getCardRunningStatus(this.cardMode));
+			this.cardHeaderStatusEl.removeClass("is-hidden", "is-error");
 		}
 		if (this.cardCopyBtnEl) {
 			this.cardCopyBtnEl.disabled = this.resultText.length === 0;
@@ -710,17 +979,23 @@ export class InAppOverlayManager {
 		if (this.cardStatusEl) {
 			this.cardStatusEl.addClass("is-hidden");
 		}
+		if (this.cardHeaderStatusEl) {
+			const statusLabel = truncated ? getCardTruncatedStatus(this.cardMode) : "完成";
+			this.cardHeaderStatusEl.setText(statusLabel);
+			this.cardHeaderStatusEl.removeClass("is-hidden");
+			this.cardHeaderStatusEl.toggleClass("is-error", truncated);
+		}
 		if (this.cardErrorEl) {
 			this.cardErrorEl.setText("");
 			this.cardErrorEl.addClass("is-hidden");
 		}
 		if (this.cardTextEl) {
-			this.cardTextEl.setText(text);
+			renderMarkdownCardBody(this.cardTextEl, text);
 			this.cardTextEl.removeClass("is-hidden");
 		}
 		if (this.cardNoteEl) {
 			if (truncated) {
-				this.cardNoteEl.setText("⚠ 输出已达到最大 Token 限制，结果可能被截断。");
+				this.cardNoteEl.setText(`⚠ ${getCardTruncatedStatus(this.cardMode)}：输出已达到最大 Token 限制。`);
 				this.cardNoteEl.removeClass("is-hidden");
 			} else {
 				this.cardNoteEl.setText("");
@@ -757,6 +1032,11 @@ export class InAppOverlayManager {
 		if (this.cardStatusEl) {
 			this.cardStatusEl.addClass("is-hidden");
 		}
+		if (this.cardHeaderStatusEl) {
+			this.cardHeaderStatusEl.setText("出错");
+			this.cardHeaderStatusEl.removeClass("is-hidden");
+			this.cardHeaderStatusEl.addClass("is-error");
+		}
 		if (this.cardErrorEl) {
 			this.cardErrorEl.setText(message || "请求失败，请稍后重试。");
 			this.cardErrorEl.removeClass("is-hidden");
@@ -781,6 +1061,7 @@ export class InAppOverlayManager {
 		this.cardCopyTimer = clearManagedTimer(this.cardCopyTimer);
 		this.speakMenuHideTimer = clearManagedTimer(this.speakMenuHideTimer);
 		this.clickSuppressTimer = clearManagedTimer(this.clickSuppressTimer);
+		this.pillPreviewMode = false;
 
 		if (this.activeDragCleanup) {
 			this.activeDragCleanup();
@@ -793,8 +1074,13 @@ export class InAppOverlayManager {
 		if (this.cardEl) {
 			this.cardEl.removeClass("is-visible");
 		}
+		if (this.cardHeaderStatusEl) {
+			this.cardHeaderStatusEl.setText("");
+			this.cardHeaderStatusEl.addClass("is-hidden");
+			this.cardHeaderStatusEl.removeClass("is-error");
+		}
 		if (this.cardTextEl) {
-			this.cardTextEl.setText("");
+			this.cardTextEl.empty();
 		}
 		if (this.cardErrorEl) {
 			this.cardErrorEl.setText("");
@@ -866,13 +1152,15 @@ export class InAppOverlayManager {
 		this.ensureOverlayMounted(win);
 		if (!this.pillEl) return;
 
+		this.pillPreviewMode = false;
 		this.pillCopyTimer = clearManagedTimer(this.pillCopyTimer);
+		this.closeHoverPill(true);
 		this.pillExpanded = false;
 		this.renderPillButtons();
-		this.syncSpeechButtonStates();
 
 		const cssVars = resolveInAppSkinCssVars(this.host.getSettings(), this.host.isDarkTheme());
 		this.pillEl.setCssProps(cssVars);
+		this.hoverPillEl?.setCssProps(cssVars);
 		this.pillEl.addClass("is-visible");
 		this.pillVisible = true;
 
@@ -888,16 +1176,28 @@ export class InAppOverlayManager {
 			true,
 		);
 		this.applyPillPosition(this.pillPos);
+		this.syncSpeechButtonStates();
 	}
 
 	private hidePill(): void {
 		this.pillCopyTimer = clearManagedTimer(this.pillCopyTimer);
+		this.closeHoverPill(true);
 		this.pillVisible = false;
 		this.pillExpanded = false;
+		this.pillDragging = false;
 		if (this.pillEl) {
 			this.pillEl.removeClass("is-visible");
 			this.pillEl.removeClass("is-dragging");
 		}
+	}
+
+	private buildPreviewMarkdown(settings: SelectionAssistantSettings): string {
+		return [
+			`**皮肤与富文本卡片预览**（工具栏 \`${settings.toolbarScale}%\`，字号 \`${settings.translationFontScale}%\`）`,
+			"- **悬停次级按钮**：将鼠标移至上方工具栏带小圆点标记的主按钮，可实时预览 **90%** 悬停副功能",
+			"- **实时联动**：调整皮肤、加粗、文字颜色或按钮配对后立即更新",
+			"    - 点击卡片右上角 `✕`、按 `Esc` 或点击「关闭预览」退出预览",
+		].join("\n");
 	}
 
 	private dismissFromOutsideInteraction(): void {
@@ -914,7 +1214,12 @@ export class InAppOverlayManager {
 	// ── Overlay DOM construction & teardown ───────────────────────────────
 
 	private ensureOverlayMounted(win: Window): void {
-		if (this.activeOverlayWin === win && this.pillEl?.isConnected && this.cardEl?.isConnected) {
+		if (
+			this.activeOverlayWin === win &&
+			this.pillEl?.isConnected &&
+			this.hoverPillEl?.isConnected &&
+			this.cardEl?.isConnected
+		) {
 			return;
 		}
 		this.unmountOverlayDom();
@@ -922,6 +1227,7 @@ export class InAppOverlayManager {
 
 		const body = win.document.body;
 		this.buildPillDom(body, win);
+		this.buildHoverPillDom(body);
 		this.buildCardDom(body, win);
 	}
 
@@ -930,16 +1236,23 @@ export class InAppOverlayManager {
 			this.activeDragCleanup();
 			this.activeDragCleanup = null;
 		}
+		this.closeHoverPill(true);
 		this.pillEl?.remove();
+		this.hoverPillEl?.remove();
 		this.cardEl?.remove();
 		this.pillEl = null;
 		this.pillPrimaryEl = null;
 		this.pillOverflowEl = null;
 		this.pillMoreBtnEl = null;
 		this.pillActionButtons.clear();
+		this.pillPrimaryIds = [];
+
+		this.hoverPillEl = null;
+		this.hoverPillBtnEl = null;
 
 		this.cardEl = null;
 		this.cardTitleEl = null;
+		this.cardHeaderStatusEl = null;
 		this.cardLangSelectEl = null;
 		this.cardBodyEl = null;
 		this.cardStatusEl = null;
@@ -977,6 +1290,13 @@ export class InAppOverlayManager {
 			attr: { type: "button", "aria-label": "展开更多按钮", "aria-expanded": "false" },
 		});
 
+		grip.addEventListener("mouseenter", () => {
+			this.cancelHoverOpenTimer();
+		});
+		moreBtn.addEventListener("mouseenter", () => {
+			this.cancelHoverOpenTimer();
+		});
+
 		// Preserve Obsidian editor selection on mousedown and support drag with 6px threshold on buttons.
 		pill.addEventListener("mousedown", (ev: MouseEvent) => {
 			if (ev.button !== 0) return;
@@ -988,9 +1308,14 @@ export class InAppOverlayManager {
 
 		moreBtn.addEventListener("click", () => {
 			if (this.consumeSuppressedPillClick()) return;
+			this.closeHoverPill(true);
 			this.pillExpanded = !this.pillExpanded;
 			this.syncPillOverflowUi();
+			this.syncPillHoverIndicators();
 			this.reclampPillInViewport();
+			if (!this.pillExpanded && this.speech.isSpeaking("selection")) {
+				this.syncSpeechButtonStates();
+			}
 		});
 
 		this.pillEl = pill;
@@ -999,23 +1324,59 @@ export class InAppOverlayManager {
 		this.pillMoreBtnEl = moreBtn;
 	}
 
+	private buildHoverPillDom(body: HTMLElement): void {
+		const hoverPill = body.createDiv({
+			cls: "sa-inapp-hover-pill",
+			attr: { role: "toolbar", "aria-label": "悬停次级操作" },
+		});
+		const hoverBtn = hoverPill.createEl("button", {
+			cls: "sa-inapp-hover-btn",
+			attr: { type: "button" },
+		});
+
+		// Non-focusing floating pill: keep editor selection & focus untouched on mousedown.
+		hoverPill.addEventListener("mousedown", (ev: MouseEvent) => {
+			if (ev.button !== 0) return;
+			ev.preventDefault();
+		});
+
+		hoverPill.addEventListener("mouseenter", () => {
+			this.cancelHoverCloseTimer();
+		});
+		hoverPill.addEventListener("mouseleave", () => {
+			if (this.hoverPillVisible && !this.hoverPinnedForSpeaking && !this.hoverPinnedForCopyToast) {
+				this.scheduleHoverClose();
+			}
+		});
+
+		hoverBtn.addEventListener("click", () => {
+			if (this.consumeSuppressedPillClick()) return;
+			this.handleHoverPillClick();
+		});
+
+		this.hoverPillEl = hoverPill;
+		this.hoverPillBtnEl = hoverBtn;
+	}
+
 	private renderPillButtons(): void {
 		if (!this.pillPrimaryEl || !this.pillOverflowEl || !this.pillMoreBtnEl) return;
 		this.pillPrimaryEl.empty();
 		this.pillOverflowEl.empty();
 		this.pillActionButtons.clear();
+		this.pillPrimaryIds = [];
 
 		const ordered = getBuiltInToolbarButtons(this.host.getSettings().toolbarOrder);
 		const { primary, overflow } = splitCollapsibleButtons(ordered, MAX_VISIBLE_TOOLBAR_BUTTONS);
 
 		for (const id of primary) {
 			if (isBuiltInButtonId(id)) {
-				this.appendPillActionButton(this.pillPrimaryEl, id);
+				this.pillPrimaryIds.push(id);
+				this.appendPillActionButton(this.pillPrimaryEl, id, true);
 			}
 		}
 		for (const id of overflow) {
 			if (isBuiltInButtonId(id)) {
-				this.appendPillActionButton(this.pillOverflowEl, id);
+				this.appendPillActionButton(this.pillOverflowEl, id, false);
 			}
 		}
 
@@ -1026,9 +1387,10 @@ export class InAppOverlayManager {
 			this.pillMoreBtnEl.addClass("is-hidden");
 		}
 		this.syncPillOverflowUi();
+		this.syncPillHoverIndicators();
 	}
 
-	private appendPillActionButton(container: HTMLElement, id: BuiltInToolbarButtonId): void {
+	private appendPillActionButton(container: HTMLElement, id: BuiltInToolbarButtonId, isPrimarySlot: boolean): void {
 		const meta = BUILTIN_TOOLBAR_META[id];
 		const btn = container.createEl("button", {
 			cls: "sa-inapp-btn",
@@ -1041,12 +1403,336 @@ export class InAppOverlayManager {
 		btn.createSpan({ cls: "sa-inapp-btn-icon", text: meta.icon });
 		btn.createSpan({ cls: "sa-inapp-btn-label", text: meta.label });
 
+		if (isPrimarySlot) {
+			btn.addEventListener("mouseenter", () => {
+				this.onPrimaryButtonMouseEnter(id);
+			});
+			btn.addEventListener("mouseleave", () => {
+				this.onPrimaryButtonMouseLeave(id);
+			});
+		}
+
 		btn.addEventListener("click", () => {
 			if (this.consumeSuppressedPillClick()) return;
 			this.handlePillButtonClick(id);
 		});
 
 		this.pillActionButtons.set(id, btn);
+	}
+
+	private syncPillHoverIndicators(): void {
+		const settings = this.host.getSettings();
+		for (const [id, btn] of this.pillActionButtons) {
+			const isPrimary = this.pillPrimaryIds.includes(id);
+			const subId = !this.pillExpanded && isPrimary ? resolveBuiltInHoverSubAction(id, settings) : null;
+			const hasHoverSub = subId !== null;
+			btn.toggleClass("has-hover-sub", hasHoverSub);
+			if (hasHoverSub) {
+				btn.removeAttribute("title");
+			} else {
+				btn.setAttr("title", BUILTIN_TOOLBAR_META[id].ariaLabel);
+			}
+		}
+	}
+
+	private canTriggerHover(): boolean {
+		return (
+			this.pillVisible &&
+			!this.pillExpanded &&
+			!this.pillDragging &&
+			!this.hoverPinnedForSpeaking &&
+			!this.hoverPinnedForCopyToast &&
+			this.pillCopyTimer === null &&
+			this.host.getSettings().toolbarHoverEnabled
+		);
+	}
+
+	private cancelHoverOpenTimer(): void {
+		this.hoverOpenTimer = clearManagedTimer(this.hoverOpenTimer);
+		this.hoverPendingHostId = null;
+	}
+
+	private cancelHoverCloseTimer(): void {
+		this.hoverCloseTimer = clearManagedTimer(this.hoverCloseTimer);
+	}
+
+	private scheduleHoverClose(): void {
+		const win = this.activeOverlayWin;
+		if (!win || !this.hoverPillVisible) return;
+		if (this.hoverPinnedForSpeaking || this.hoverPinnedForCopyToast) return;
+		this.cancelHoverCloseTimer();
+		const id = win.setTimeout(() => {
+			this.hoverCloseTimer = null;
+			if (!this.hoverPinnedForSpeaking && !this.hoverPinnedForCopyToast) {
+				this.closeHoverPill(false);
+			}
+		}, HOVER_CLOSE_DELAY_MS);
+		this.hoverCloseTimer = { win, id };
+	}
+
+	private detachHoverCorridorWatcher(): void {
+		if (this.hoverCorridorCleanup) {
+			this.hoverCorridorCleanup();
+			this.hoverCorridorCleanup = null;
+		}
+	}
+
+	private attachHoverCorridorWatcher(win: Window): void {
+		this.detachHoverCorridorWatcher();
+		if (this.hoverPinnedForSpeaking || this.hoverPinnedForCopyToast) return;
+
+		const onMove = (ev: MouseEvent) => {
+			if (!this.hoverPillVisible || this.hoverPinnedForSpeaking || this.hoverPinnedForCopyToast) {
+				this.detachHoverCorridorWatcher();
+				return;
+			}
+			if (this.isPointInHoverCorridor(ev.clientX, ev.clientY)) {
+				this.cancelHoverCloseTimer();
+			} else if (!this.hoverCloseTimer) {
+				this.scheduleHoverClose();
+			}
+		};
+
+		win.addEventListener("mousemove", onMove, true);
+		this.hoverCorridorCleanup = () => {
+			win.removeEventListener("mousemove", onMove, true);
+		};
+	}
+
+	private isPointInHoverCorridor(x: number, y: number): boolean {
+		if (!this.hoverPillEl || !this.hoverActiveHostId) return false;
+		const hostBtn = this.pillActionButtons.get(this.hoverActiveHostId);
+		if (!hostBtn) return false;
+
+		const rBtn = hostBtn.getBoundingClientRect();
+		const rHover = this.hoverPillEl.getBoundingClientRect();
+		const pad = 2;
+		const inBtn = x >= rBtn.left - pad && x <= rBtn.right + pad && y >= rBtn.top - pad && y <= rBtn.bottom + pad;
+		if (inBtn) return true;
+
+		const inHover =
+			x >= rHover.left - pad && x <= rHover.right + pad && y >= rHover.top - pad && y <= rHover.bottom + pad;
+		if (inHover) return true;
+
+		const bridgeLeft = Math.min(rBtn.left, rHover.left) - pad;
+		const bridgeRight = Math.max(rBtn.right, rHover.right) + pad;
+		const bridgeTop = Math.min(rBtn.bottom, rHover.bottom) - pad;
+		const bridgeBottom = Math.max(rBtn.top, rHover.top) + pad;
+		return x >= bridgeLeft && x <= bridgeRight && y >= bridgeTop && y <= bridgeBottom;
+	}
+
+	private closeHoverPill(forceUnpin: boolean): void {
+		this.cancelHoverOpenTimer();
+		this.cancelHoverCloseTimer();
+		this.detachHoverCorridorWatcher();
+		this.hoverPillVisible = false;
+		this.hoverActiveHostId = null;
+		this.hoverActiveSubId = null;
+		if (forceUnpin) {
+			this.hoverPinnedForSpeaking = false;
+			this.hoverPinnedForCopyToast = false;
+			this.hoverCopyHostId = null;
+		}
+		if (this.hoverPillEl) {
+			this.hoverPillEl.removeClass("is-visible", "is-speaking-stop", "is-copied");
+		}
+		if (this.hoverPillBtnEl) {
+			this.hoverPillBtnEl.removeClass("is-speaking-stop", "is-copied");
+		}
+	}
+
+	private onPrimaryButtonMouseEnter(hostId: BuiltInToolbarButtonId): void {
+		if (!this.canTriggerHover()) return;
+		if (!this.pillPrimaryIds.includes(hostId)) return;
+
+		const subId = resolveBuiltInHoverSubAction(hostId, this.host.getSettings());
+		if (this.hoverPillVisible) {
+			this.cancelHoverOpenTimer();
+			this.cancelHoverCloseTimer();
+			if (subId) {
+				if (this.hoverActiveHostId !== hostId || this.hoverActiveSubId !== subId) {
+					this.showHoverPillForHost(hostId, subId);
+				}
+			} else {
+				this.closeHoverPill(false);
+			}
+			return;
+		}
+
+		this.cancelHoverOpenTimer();
+		if (!subId) return;
+
+		const win = this.activeOverlayWin;
+		if (!win) return;
+		this.hoverPendingHostId = hostId;
+		const id = win.setTimeout(() => {
+			this.hoverOpenTimer = null;
+			const pendingHost = this.hoverPendingHostId;
+			this.hoverPendingHostId = null;
+			if (!pendingHost || !this.canTriggerHover()) return;
+			if (!this.pillPrimaryIds.includes(pendingHost)) return;
+			const resolved = resolveBuiltInHoverSubAction(pendingHost, this.host.getSettings());
+			if (!resolved) return;
+			this.showHoverPillForHost(pendingHost, resolved);
+		}, HOVER_OPEN_DELAY_MS);
+		this.hoverOpenTimer = { win, id };
+	}
+
+	private onPrimaryButtonMouseLeave(hostId: BuiltInToolbarButtonId): void {
+		if (this.hoverPendingHostId === hostId) {
+			this.cancelHoverOpenTimer();
+		}
+		if (
+			this.hoverPillVisible &&
+			this.hoverActiveHostId === hostId &&
+			!this.hoverPinnedForSpeaking &&
+			!this.hoverPinnedForCopyToast
+		) {
+			this.scheduleHoverClose();
+		}
+	}
+
+	private showHoverPillForHost(hostId: BuiltInToolbarButtonId, subId: BuiltInToolbarButtonId): void {
+		const win = this.activeOverlayWin;
+		if (!win || !this.pillEl || !this.hoverPillEl || !this.hoverPillBtnEl || !this.pillVisible) return;
+		const hostBtn = this.pillActionButtons.get(hostId);
+		if (!hostBtn) return;
+
+		this.cancelHoverOpenTimer();
+		this.cancelHoverCloseTimer();
+		this.hoverActiveHostId = hostId;
+		this.hoverActiveSubId = subId;
+
+		const cssVars = resolveInAppSkinCssVars(this.host.getSettings(), this.host.isDarkTheme());
+		this.hoverPillEl.setCssProps(cssVars);
+		this.renderHoverPillButtonVisual();
+
+		this.hoverPillEl.addClass("is-visible");
+		this.hoverPillVisible = true;
+		this.positionHoverPillForHost(win, hostBtn);
+		if (this.hoverPinnedForSpeaking || this.hoverPinnedForCopyToast) {
+			this.detachHoverCorridorWatcher();
+		} else {
+			this.attachHoverCorridorWatcher(win);
+		}
+	}
+
+	private renderHoverPillButtonVisual(): void {
+		const btn = this.hoverPillBtnEl;
+		const subId = this.hoverActiveSubId;
+		if (!btn || !subId) return;
+
+		btn.empty();
+		btn.removeClass("is-speaking-stop", "is-copied");
+		this.hoverPillEl?.removeClass("is-speaking-stop", "is-copied");
+
+		if (subId === "copy" && this.hoverPinnedForCopyToast) {
+			btn.createSpan({ cls: "sa-inapp-hover-label", text: "✓ 已复制" });
+			btn.addClass("is-copied");
+			this.hoverPillEl?.addClass("is-copied");
+			btn.setAttr("aria-label", "已复制");
+			btn.disabled = false;
+			return;
+		}
+
+		if (subId === "speak" && this.speech.isSpeaking("selection")) {
+			btn.createSpan({ cls: "sa-inapp-hover-icon", text: "■" });
+			btn.createSpan({ cls: "sa-inapp-hover-label", text: "停止" });
+			btn.addClass("is-speaking-stop");
+			this.hoverPillEl?.addClass("is-speaking-stop");
+			btn.setAttr("aria-label", "停止朗读");
+			btn.disabled = false;
+			return;
+		}
+
+		const meta = BUILTIN_TOOLBAR_META[subId];
+		btn.createSpan({ cls: "sa-inapp-hover-icon", text: meta.icon });
+		btn.createSpan({ cls: "sa-inapp-hover-label", text: meta.label });
+		btn.setAttr("aria-label", meta.ariaLabel);
+		btn.disabled = false;
+	}
+
+	private positionHoverPillForHost(win: Window, hostBtn: HTMLButtonElement): void {
+		if (!this.pillEl || !this.hoverPillEl) return;
+		const btnRect = hostBtn.getBoundingClientRect();
+		const pillRect = this.pillEl.getBoundingClientRect();
+		const hoverRect = this.hoverPillEl.getBoundingClientRect();
+		const hostRect: AnchorBox = {
+			left: btnRect.left,
+			right: btnRect.right,
+			top: Math.min(btnRect.top, pillRect.top),
+			bottom: Math.max(btnRect.bottom, pillRect.bottom),
+		};
+		const hoverSize: SizeBox = {
+			width: hoverRect.width > 0 ? hoverRect.width : 64,
+			height: hoverRect.height > 0 ? hoverRect.height : 28,
+		};
+		const pos = clampHoverPillPosition(hostRect, hoverSize, {
+			width: win.innerWidth,
+			height: win.innerHeight,
+		});
+		this.applyHoverPillPosition(pos);
+	}
+
+	private repositionActiveHoverPill(): void {
+		if (!this.hoverPillVisible || !this.activeOverlayWin || !this.hoverActiveHostId) return;
+		if (!this.pillPrimaryIds.includes(this.hoverActiveHostId)) {
+			this.closeHoverPill(true);
+			return;
+		}
+		const hostBtn = this.pillActionButtons.get(this.hoverActiveHostId);
+		if (!hostBtn) {
+			this.closeHoverPill(true);
+			return;
+		}
+		this.positionHoverPillForHost(this.activeOverlayWin, hostBtn);
+	}
+
+	private applyHoverPillPosition(pos: Point2D): void {
+		this.hoverPillEl?.setCssProps({
+			"--sa-hover-x": `${pos.x}px`,
+			"--sa-hover-y": `${pos.y}px`,
+		});
+	}
+
+	private handleHoverPillClick(): void {
+		if (this.hoverPinnedForCopyToast || this.pillCopyTimer !== null) return;
+		if (this.pillPreviewMode) return;
+
+		const subId = this.hoverActiveSubId;
+		if (!subId) return;
+		const win = this.activeOverlayWin ?? this.resolveTargetWindow();
+
+		if (subId === "copy") {
+			this.hoverCopyHostId = this.hoverActiveHostId;
+			void this.handlePillCopy(win, true);
+			return;
+		}
+
+		if (subId === "speak") {
+			this.handlePillButtonClick("speak");
+			return;
+		}
+
+		this.closeHoverPill(true);
+		this.handlePillButtonClick(subId);
+	}
+
+	private isActionDirectlyVisibleInPill(id: BuiltInToolbarButtonId): boolean {
+		if (!this.pillVisible) return false;
+		if (this.pillPrimaryIds.includes(id)) return true;
+		return this.pillExpanded && this.pillActionButtons.has(id);
+	}
+
+	private findVisibleHoverHostForSubAction(targetSubId: BuiltInToolbarButtonId): BuiltInToolbarButtonId | null {
+		const settings = this.host.getSettings();
+		if (!settings.toolbarHoverEnabled) return null;
+		for (const hostId of this.pillPrimaryIds) {
+			if (resolveBuiltInHoverSubAction(hostId, settings) === targetSubId) {
+				return hostId;
+			}
+		}
+		return null;
 	}
 
 	private syncPillOverflowUi(): void {
@@ -1058,6 +1744,8 @@ export class InAppOverlayManager {
 	}
 
 	private handlePillButtonClick(id: BuiltInToolbarButtonId): void {
+		if (this.pillCopyTimer !== null) return;
+		if (this.pillPreviewMode) return;
 		const win = this.activeOverlayWin ?? this.resolveTargetWindow();
 
 		if (id === "speak") {
@@ -1086,11 +1774,12 @@ export class InAppOverlayManager {
 		}
 
 		if (id === "copy") {
-			void this.handlePillCopy(win);
+			void this.handlePillCopy(win, false);
 			return;
 		}
 
 		if (isCardActionMode(id)) {
+			this.closeHoverPill(true);
 			const snap = readObsidianSelection(this.host.app);
 			if (!snap.ok) {
 				if (snap.isPassword) this.host.onDiagnostic("inapp_rejected", "rejected:password");
@@ -1106,7 +1795,12 @@ export class InAppOverlayManager {
 		}
 	}
 
-	private async handlePillCopy(win: Window): Promise<void> {
+	private async handlePillCopy(win: Window, fromHover: boolean): Promise<void> {
+		if (fromHover) {
+			this.cancelHoverOpenTimer();
+			this.cancelHoverCloseTimer();
+			this.detachHoverCorridorWatcher();
+		}
 		const snap = readObsidianSelection(this.host.app);
 		if (!snap.ok) {
 			if (snap.isPassword) this.host.onDiagnostic("inapp_rejected", "rejected:password");
@@ -1121,11 +1815,38 @@ export class InAppOverlayManager {
 			return;
 		}
 
-		const copyBtn = this.pillActionButtons.get("copy");
-		if (copyBtn && this.pillVisible) {
-			copyBtn.empty();
-			copyBtn.createSpan({ cls: "sa-inapp-btn-label", text: "✓ 已复制" });
-			copyBtn.addClass("is-copied");
+		if (!this.pillVisible) return;
+
+		if (fromHover) {
+			const hostId = this.hoverActiveHostId ?? this.hoverCopyHostId;
+			const hostBtn = hostId ? this.pillActionButtons.get(hostId) : undefined;
+			if (hostId && hostBtn && this.hoverPillEl && this.hoverPillBtnEl) {
+				this.hoverPinnedForCopyToast = true;
+				this.hoverActiveHostId = hostId;
+				this.hoverActiveSubId = "copy";
+				this.cancelHoverOpenTimer();
+				this.cancelHoverCloseTimer();
+				this.detachHoverCorridorWatcher();
+				this.renderHoverPillButtonVisual();
+				this.hoverPillEl.addClass("is-visible");
+				this.hoverPillVisible = true;
+				this.positionHoverPillForHost(win, hostBtn);
+			} else {
+				const copyBtn = this.pillActionButtons.get("copy");
+				if (copyBtn) {
+					copyBtn.empty();
+					copyBtn.createSpan({ cls: "sa-inapp-btn-label", text: "✓ 已复制" });
+					copyBtn.addClass("is-copied");
+				}
+			}
+		} else {
+			this.closeHoverPill(true);
+			const copyBtn = this.pillActionButtons.get("copy");
+			if (copyBtn) {
+				copyBtn.empty();
+				copyBtn.createSpan({ cls: "sa-inapp-btn-label", text: "✓ 已复制" });
+				copyBtn.addClass("is-copied");
+			}
 		}
 
 		this.pillCopyTimer = clearManagedTimer(this.pillCopyTimer);
@@ -1146,6 +1867,7 @@ export class InAppOverlayManager {
 		const titleWrap = header.createDiv({ cls: "sa-inapp-card-title-wrap" });
 		titleWrap.createSpan({ cls: "sa-inapp-card-accent-dot" });
 		const titleEl = titleWrap.createSpan({ cls: "sa-inapp-card-title", text: "划词翻译" });
+		const headerStatusEl = titleWrap.createSpan({ cls: "sa-inapp-card-state is-hidden" });
 
 		const headerOps = header.createDiv({ cls: "sa-inapp-card-header-ops" });
 		const langSelect = headerOps.createEl("select", {
@@ -1298,6 +2020,7 @@ export class InAppOverlayManager {
 
 		this.cardEl = card;
 		this.cardTitleEl = titleEl;
+		this.cardHeaderStatusEl = headerStatusEl;
 		this.cardLangSelectEl = langSelect;
 		this.cardBodyEl = bodyEl;
 		this.cardStatusEl = statusEl;
@@ -1395,7 +2118,8 @@ export class InAppOverlayManager {
 			this.speech.stop();
 			return;
 		}
-		const text = target === "source" ? this.sourceText : this.resultText;
+		const rawText = target === "source" ? this.sourceText : this.resultText;
+		const text = target === "translation" ? stripMarkdownForSpeech(rawText) : rawText;
 		if (!text.trim()) return;
 
 		let langHint: string | null;
@@ -1436,9 +2160,47 @@ export class InAppOverlayManager {
 			}
 		}
 
+		if (this.pillVisible && !this.pillPreviewMode) {
+			if (speakingSelection) {
+				if (this.isActionDirectlyVisibleInPill("speak")) {
+					if (this.hoverPinnedForSpeaking || (this.hoverPillVisible && this.hoverActiveSubId === "speak")) {
+						this.closeHoverPill(true);
+					}
+				} else {
+					const hostId = !this.pillExpanded ? this.findVisibleHoverHostForSubAction("speak") : null;
+					if (hostId) {
+						this.hoverPinnedForSpeaking = true;
+						this.showHoverPillForHost(hostId, "speak");
+					} else {
+						this.closeHoverPill(true);
+						if (
+							!this.pillExpanded &&
+							this.pillOverflowEl &&
+							this.pillMoreBtnEl &&
+							!this.pillMoreBtnEl.hasClass("is-hidden")
+						) {
+							this.pillExpanded = true;
+							this.syncPillOverflowUi();
+							this.syncPillHoverIndicators();
+							this.reclampPillInViewport();
+						}
+					}
+				}
+			} else if (this.hoverPinnedForSpeaking || (this.hoverPillVisible && this.hoverActiveSubId === "speak")) {
+				this.hoverPinnedForSpeaking = false;
+				this.closeHoverPill(true);
+			} else if (this.hoverPillVisible) {
+				this.renderHoverPillButtonVisual();
+			}
+		} else if (!speakingSelection && this.hoverPinnedForSpeaking) {
+			this.hoverPinnedForSpeaking = false;
+			this.closeHoverPill(true);
+		}
+
 		const speakingSource = this.speech.isSpeaking("source");
 		const speakingTrans = this.speech.isSpeaking("translation");
 		const speakingCard = speakingSource || speakingTrans;
+		const resultNoun = getCardResultNoun(this.cardMode);
 
 		if (this.cardSpeakBtnEl) {
 			this.cardSpeakBtnEl.setText(speakingCard ? "■ 停止" : "🔊 朗读");
@@ -1450,7 +2212,7 @@ export class InAppOverlayManager {
 			this.cardSpeakSourceItemEl.toggleClass("is-speaking", speakingSource);
 		}
 		if (this.cardSpeakTransItemEl) {
-			this.cardSpeakTransItemEl.setText(speakingTrans ? "■ 停止译文" : "▶ 播放译文");
+			this.cardSpeakTransItemEl.setText(speakingTrans ? `■ 停止${resultNoun}` : `▶ 播放${resultNoun}`);
 			this.cardSpeakTransItemEl.toggleClass("is-speaking", speakingTrans);
 		}
 	}
@@ -1475,7 +2237,11 @@ export class InAppOverlayManager {
 			const dx = moveEv.clientX - startX;
 			const dy = moveEv.clientY - startY;
 			if (!moved && Math.hypot(dx, dy) < threshold) return;
-			moved = true;
+			if (!moved) {
+				moved = true;
+				this.pillDragging = true;
+				this.closeHoverPill(false);
+			}
 			if (!this.pillEl) return;
 			this.pillEl.addClass("is-dragging");
 			const rect = this.pillEl.getBoundingClientRect();
@@ -1494,6 +2260,7 @@ export class InAppOverlayManager {
 			win.removeEventListener("mouseup", stopDrag, true);
 			win.removeEventListener("blur", stopDrag);
 			this.activeDragCleanup = null;
+			this.pillDragging = false;
 			this.pillEl?.removeClass("is-dragging");
 			if (moved) {
 				this.suppressNextPillClick = true;
@@ -1503,6 +2270,9 @@ export class InAppOverlayManager {
 					this.suppressNextPillClick = false;
 				}, 0);
 				this.clickSuppressTimer = { win, id };
+				if (this.hoverPinnedForSpeaking && this.speech.isSpeaking("selection")) {
+					this.syncSpeechButtonStates();
+				}
 			}
 		};
 
@@ -1602,12 +2372,17 @@ export class InAppOverlayManager {
 
 	// ── Window, focus & anchor helpers ────────────────────────────────────
 
-	private isEventInsideOverlay(ev: Event): boolean {
-		const node = asEventNode(ev.target);
+	private isInsideOverlay(target: EventTarget | null): boolean {
+		const node = asEventNode(target);
 		if (!node) return false;
 		if (this.pillEl && this.pillEl.contains(node)) return true;
+		if (this.hoverPillEl && this.hoverPillEl.contains(node)) return true;
 		if (this.cardEl && this.cardEl.contains(node)) return true;
 		return false;
+	}
+
+	private isEventInsideOverlay(ev: Event): boolean {
+		return this.isInsideOverlay(ev.target);
 	}
 
 	private resolveTargetWindow(): Window {
@@ -1620,7 +2395,7 @@ export class InAppOverlayManager {
 	private captureSavedFocus(win: Window): void {
 		const activeEl = asHtmlElement(win.document.activeElement);
 		if (!activeEl) return;
-		if (this.pillEl?.contains(activeEl) || this.cardEl?.contains(activeEl)) return;
+		if (this.isInsideOverlay(activeEl)) return;
 		this.savedFocusEl = activeEl;
 		this.savedEditableRange = null;
 		if (activeEl.isContentEditable && !activeEl.closest(".cm-editor")) {
@@ -1640,9 +2415,7 @@ export class InAppOverlayManager {
 
 	private restoreSavedFocusIfNeeded(win: Window): void {
 		const activeEl = asHtmlElement(win.document.activeElement);
-		const insideOverlay = Boolean(
-			activeEl && (this.pillEl?.contains(activeEl) || this.cardEl?.contains(activeEl)),
-		);
+		const insideOverlay = Boolean(activeEl && this.isInsideOverlay(activeEl));
 		const shouldRestoreFocus = !activeEl || activeEl === win.document.body || insideOverlay;
 		if (shouldRestoreFocus && this.savedFocusEl?.isConnected) {
 			try {

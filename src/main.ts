@@ -43,9 +43,10 @@ import {
 	normalizeProcessList,
 	normalizeSherpaSpeakerId,
 	normalizeSherpaThreads,
-	normalizeToolbarOrder,
 	normalizeTtsEngine,
+	resolveToolbarLayout,
 } from "./policy.ts";
+import { isWordLookupCandidate } from "./prompt.ts";
 import { SelectionAssistantSettingTab } from "./settings-tab.ts";
 import {
 	discoverLocalSkills,
@@ -73,6 +74,7 @@ const CARD_ACTION_META: Record<CardActionMode, { title: string; doneEvent: strin
 	translate: { title: "翻译", doneEvent: "translated" },
 	summary: { title: "总结", doneEvent: "summarized" },
 	optimize_prompt: { title: "提示词优化", doneEvent: "optimized_prompt" },
+	explain: { title: "解释", doneEvent: "explained" },
 };
 
 function formatErrorMessage(err: unknown): string {
@@ -80,7 +82,7 @@ function formatErrorMessage(err: unknown): string {
 }
 
 function isCardActionMode(action: string): action is CardActionMode {
-	return action === "translate" || action === "summary" || action === "optimize_prompt";
+	return action === "translate" || action === "summary" || action === "optimize_prompt" || action === "explain";
 }
 
 function extractWindowBounds(ev: {
@@ -103,54 +105,65 @@ function extractWindowBounds(ev: {
 function hydrateSettings(
 	saved: Partial<SelectionAssistantSettings> | null,
 	vaultBase: string | undefined,
-): SelectionAssistantSettings {
+): { settings: SelectionAssistantSettings; migrated: boolean } {
 	const boolOr = (val: unknown, fallback: boolean): boolean => (typeof val === "boolean" ? val : fallback);
 	const trimmedStr = (val: unknown): string => (typeof val === "string" ? val.trim() : "");
+	const layout = resolveToolbarLayout(saved);
 	return {
-		...DEFAULT_SETTINGS,
-		...saved,
-		helperExePath: trimmedStr(saved?.helperExePath),
-		toolbarScale: clampScale(saved?.toolbarScale, MIN_TOOLBAR_SCALE, MAX_TOOLBAR_SCALE, DEFAULT_SETTINGS.toolbarScale),
-		translationFontScale: clampScale(
-			saved?.translationFontScale,
-			MIN_FONT_SCALE,
-			MAX_FONT_SCALE,
-			DEFAULT_SETTINGS.translationFontScale,
-		),
-		toolbarFontBold: boolOr(saved?.toolbarFontBold, DEFAULT_SETTINGS.toolbarFontBold),
-		toolbarTextColor: normalizeHexColor(saved?.toolbarTextColor),
-		toolbarOrder: normalizeToolbarOrder(saved?.toolbarOrder),
-		translationCustomPrompt:
-			typeof saved?.translationCustomPrompt === "string"
-				? normalizeCustomPrompt(saved.translationCustomPrompt)
-				: DEFAULT_SETTINGS.translationCustomPrompt,
-		enabledSkillPaths: normalizeSkillPathList(saved?.enabledSkillPaths, { vaultBasePath: vaultBase }),
-		extraSkillPaths: normalizeSkillPathList(saved?.extraSkillPaths, { vaultBasePath: vaultBase }),
-		customTranslationSkills: normalizeCustomTranslationSkills(saved?.customTranslationSkills),
-		ttsEngine: normalizeTtsEngine(saved?.ttsEngine),
-		ttsSherpaModelId: trimmedStr(saved?.ttsSherpaModelId),
-		ttsSherpaSpeakerId: normalizeSherpaSpeakerId(saved?.ttsSherpaSpeakerId),
-		ttsSherpaThreads: normalizeSherpaThreads(saved?.ttsSherpaThreads),
-		ttsModelStorageDir: trimmedStr(saved?.ttsModelStorageDir),
-		customTtsModels: normalizeCustomTtsModels(saved?.customTtsModels),
-		skinCategory: normalizeSkinCategory(saved?.skinCategory),
-		eastSkinId: normalizeSkinId("east", saved?.eastSkinId),
-		westSkinId: normalizeSkinId("west", saved?.westSkinId),
-		screenshotSaveDir: trimmedStr(saved?.screenshotSaveDir),
-		screenshotWindowFocusEnabled: boolOr(
-			saved?.screenshotWindowFocusEnabled,
-			DEFAULT_SETTINGS.screenshotWindowFocusEnabled,
-		),
-		screenshotHotkey: normalizeHotkeyString(saved?.screenshotHotkey, DEFAULT_SCREENSHOT_HOTKEY),
-		screenshotHotkeyDirectCapture: boolOr(
-			saved?.screenshotHotkeyDirectCapture,
-			DEFAULT_SETTINGS.screenshotHotkeyDirectCapture,
-		),
-		altRightClickToolbarEnabled: boolOr(
-			saved?.altRightClickToolbarEnabled,
-			DEFAULT_SETTINGS.altRightClickToolbarEnabled,
-		),
-		blacklist: normalizeProcessList(Array.isArray(saved?.blacklist) ? saved.blacklist : DEFAULT_SETTINGS.blacklist),
+		migrated: layout.migrated,
+		settings: {
+			...DEFAULT_SETTINGS,
+			...saved,
+			helperExePath: trimmedStr(saved?.helperExePath),
+			toolbarScale: clampScale(saved?.toolbarScale, MIN_TOOLBAR_SCALE, MAX_TOOLBAR_SCALE, DEFAULT_SETTINGS.toolbarScale),
+			translationFontScale: clampScale(
+				saved?.translationFontScale,
+				MIN_FONT_SCALE,
+				MAX_FONT_SCALE,
+				DEFAULT_SETTINGS.translationFontScale,
+			),
+			toolbarFontBold: boolOr(saved?.toolbarFontBold, DEFAULT_SETTINGS.toolbarFontBold),
+			toolbarTextColor: normalizeHexColor(saved?.toolbarTextColor),
+			toolbarOrder: layout.toolbarOrder,
+			toolbarHoverEnabled: layout.toolbarHoverEnabled,
+			toolbarHoverMap: layout.toolbarHoverMap,
+			toolbarLayoutVersion: layout.toolbarLayoutVersion,
+			translationCustomPrompt:
+				typeof saved?.translationCustomPrompt === "string"
+					? normalizeCustomPrompt(saved.translationCustomPrompt)
+					: DEFAULT_SETTINGS.translationCustomPrompt,
+			wordDictionaryCardEnabled: boolOr(
+				saved?.wordDictionaryCardEnabled,
+				DEFAULT_SETTINGS.wordDictionaryCardEnabled,
+			),
+			enabledSkillPaths: normalizeSkillPathList(saved?.enabledSkillPaths, { vaultBasePath: vaultBase }),
+			extraSkillPaths: normalizeSkillPathList(saved?.extraSkillPaths, { vaultBasePath: vaultBase }),
+			customTranslationSkills: normalizeCustomTranslationSkills(saved?.customTranslationSkills),
+			ttsEngine: normalizeTtsEngine(saved?.ttsEngine),
+			ttsSherpaModelId: trimmedStr(saved?.ttsSherpaModelId),
+			ttsSherpaSpeakerId: normalizeSherpaSpeakerId(saved?.ttsSherpaSpeakerId),
+			ttsSherpaThreads: normalizeSherpaThreads(saved?.ttsSherpaThreads),
+			ttsModelStorageDir: trimmedStr(saved?.ttsModelStorageDir),
+			customTtsModels: normalizeCustomTtsModels(saved?.customTtsModels),
+			skinCategory: normalizeSkinCategory(saved?.skinCategory),
+			eastSkinId: normalizeSkinId("east", saved?.eastSkinId),
+			westSkinId: normalizeSkinId("west", saved?.westSkinId),
+			screenshotSaveDir: trimmedStr(saved?.screenshotSaveDir),
+			screenshotWindowFocusEnabled: boolOr(
+				saved?.screenshotWindowFocusEnabled,
+				DEFAULT_SETTINGS.screenshotWindowFocusEnabled,
+			),
+			screenshotHotkey: normalizeHotkeyString(saved?.screenshotHotkey, DEFAULT_SCREENSHOT_HOTKEY),
+			screenshotHotkeyDirectCapture: boolOr(
+				saved?.screenshotHotkeyDirectCapture,
+				DEFAULT_SETTINGS.screenshotHotkeyDirectCapture,
+			),
+			altRightClickToolbarEnabled: boolOr(
+				saved?.altRightClickToolbarEnabled,
+				DEFAULT_SETTINGS.altRightClickToolbarEnabled,
+			),
+			blacklist: normalizeProcessList(Array.isArray(saved?.blacklist) ? saved.blacklist : DEFAULT_SETTINGS.blacklist),
+		},
 	};
 }
 
@@ -184,7 +197,11 @@ export default class SelectionAssistantPlugin extends Plugin {
 
 	async onload(): Promise<void> {
 		const saved = (await this.loadData()) as Partial<SelectionAssistantSettings> | null;
-		this.settings = hydrateSettings(saved, this.getVaultBasePath());
+		const hydrated = hydrateSettings(saved, this.getVaultBasePath());
+		this.settings = hydrated.settings;
+		if (hydrated.migrated) {
+			this.scheduleSaveSettings(1000);
+		}
 
 		this.testSpeech = new InAppSpeechController({
 			onError: (msg) => {
@@ -303,6 +320,12 @@ export default class SelectionAssistantPlugin extends Plugin {
 			id: "optimize-prompt",
 			name: "Optimize selected prompt",
 			callback: () => this.runSelectionCommand("optimize_prompt"),
+		});
+
+		this.addCommand({
+			id: "explain-selection",
+			name: "Explain selected text",
+			callback: () => this.runSelectionCommand("explain"),
 		});
 
 		this.addCommand({
@@ -539,19 +562,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 			return;
 		}
 		this.clearActiveSession(true);
-		const target = getLanguage(this.settings.primaryTargetLanguage);
-		this.inAppOverlay.beginCardStream({
-			mode: "translate",
-			sourceText: "",
-			sourceLangCode: "en",
-			targetLangCode: target?.code ?? "zh-Hans",
-			targetLangLabel: target?.label ?? "简体中文",
-			editable: false,
-		});
-		this.inAppOverlay.finishCardStream(
-			"这是内置模式的结果卡片外观预览。\n调整皮肤、字号或缩放后，可点击「预览大小 / 预览皮肤」查看最新样式。",
-			false,
-		);
+		this.inAppOverlay.showPreview();
 	}
 
 	dismissOverlayUi(): void {
@@ -734,7 +745,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 		if (req.targetLangCode) {
 			target = getLanguage(req.targetLangCode);
 		}
-		if (!target && req.mode === "summary") {
+		if (!target && (req.mode === "summary" || req.mode === "explain")) {
 			target = getLanguage(this.settings.primaryTargetLanguage);
 		}
 		if (!target) {
@@ -988,7 +999,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 		this.clearActiveSession(true);
 		const detection = detectLanguage(text);
 		let target: Language | undefined;
-		if (cardMode === "summary") {
+		if (cardMode === "summary" || cardMode === "explain") {
 			target = getLanguage(this.settings.primaryTargetLanguage);
 		}
 		if (!target) {
@@ -1024,7 +1035,12 @@ export default class SelectionAssistantPlugin extends Plugin {
 	}
 
 	private runTranslation(session: ActiveTranslationSession, target: Language): void {
-		const canReplace = canOfferReplace(session.editability, session.processName);
+		const wordCard =
+			session.mode === "translate" &&
+			this.settings.wordDictionaryCardEnabled &&
+			isWordLookupCandidate(session.sourceText);
+		const canReplace =
+			session.mode === "explain" || wordCard ? false : canOfferReplace(session.editability, session.processName);
 		const sourceLabel = session.detection.language?.label ?? "自动检测";
 		const actionMeta = CARD_ACTION_META[session.mode];
 
@@ -1103,6 +1119,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 			source: session.detection,
 			target,
 			mode: session.mode,
+			wordDictionaryCard: wordCard,
 			customPrompt,
 			skills,
 			onReasoning: () => {
