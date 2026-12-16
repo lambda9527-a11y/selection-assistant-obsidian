@@ -1134,7 +1134,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 					"aria-pressed": s.toolbarTextColor === preset.hex ? "true" : "false",
 				},
 			});
-			sw.setCssProps({ background: preset.hex });
+			sw.setCssProps({ "--sa-swatch-bg": preset.hex });
 			sw.addEventListener("click", () => {
 				this.applyToolbarTextColor(preset.hex, true);
 			});
@@ -2200,7 +2200,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			}
 		};
 
-		const pillWeight = s.toolbarFontBold ? "700" : "400";
+		const isBold = s.toolbarFontBold;
 		const customColor = normalizeHexColor(s.toolbarTextColor);
 
 		for (const preset of presets) {
@@ -2217,21 +2217,20 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 
 			const preview = card.createDiv({ cls: "sa-skin-preview" });
 			preview.setCssProps({
-				background: `linear-gradient(180deg, ${c.surfaceTop}, ${c.surfaceBottom})`,
-				"border-color": c.border,
+				"--sa-preview-bg": `linear-gradient(180deg, ${c.surfaceTop}, ${c.surfaceBottom})`,
+				"--sa-preview-border": c.border,
 			});
 
 			const stripe = preview.createDiv({ cls: "sa-skin-preview-stripe" });
-			stripe.setCssProps({ background: c.accentBg });
+			stripe.setCssProps({ "--sa-stripe-bg": c.accentBg });
 
 			const dots = preview.createDiv({ cls: "sa-skin-preview-pills" });
 			const previewTextColor = customColor || c.textPrimary;
 			const addPill = (text: string, bg: string, color: string, isAccent: boolean, skinText: string) => {
-				const pill = dots.createSpan({ cls: "sa-skin-mini-pill", text });
+				const pill = dots.createSpan({ cls: isBold ? "sa-skin-mini-pill is-bold" : "sa-skin-mini-pill", text });
 				pill.setCssProps({
-					background: bg,
-					color,
-					"font-weight": pillWeight,
+					"--sa-pill-bg": bg,
+					"--sa-pill-fg": color,
 				});
 				this.skinPreviewPills.push({ el: pill, isAccent, skinText });
 			};
@@ -2764,14 +2763,12 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 
 	private syncSkinPreviewTypography(): void {
 		const s = this.plugin.settings;
-		const weight = s.toolbarFontBold ? "700" : "400";
 		const custom = normalizeHexColor(s.toolbarTextColor);
 		for (const item of this.skinPreviewPills) {
-			item.el.setCssProps(
-				item.isAccent
-					? { "font-weight": weight }
-					: { "font-weight": weight, color: custom || item.skinText },
-			);
+			item.el.toggleClass("is-bold", s.toolbarFontBold);
+			if (!item.isAccent) {
+				item.el.setCssProps({ "--sa-pill-fg": custom || item.skinText });
+			}
 		}
 	}
 
