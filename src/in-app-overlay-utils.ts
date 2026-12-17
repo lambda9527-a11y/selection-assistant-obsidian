@@ -31,7 +31,17 @@ export interface Point2D {
 
 export type InAppSpeechTarget = "selection" | "source" | "translation";
 
-export type BuiltInToolbarButtonId = Exclude<ToolbarButtonId, "screenshot">;
+export type BuiltInToolbarButtonId = Exclude<ToolbarButtonId, "screenshot" | "screenshot_translate">;
+
+export type InAppCardErrorAction = "retry" | "open_settings" | "none";
+
+export type InAppSettingsTabTarget = "translation" | "screenshot";
+
+export interface ImageScaleDimensions {
+	width: number;
+	height: number;
+	scaled: boolean;
+}
 
 export interface ToolbarButtonMeta {
 	icon: string;
@@ -84,12 +94,45 @@ const SPEECH_LANG_MAP: Record<string, string> = {
 	ar: "ar-SA",
 };
 
+export const IN_APP_EXCLUDED_BUTTONS: ReadonlySet<string> = new Set([
+	"screenshot",
+	"screenshot_translate",
+]);
+
+/**
+ * Type guard checking whether a toolbar button ID is supported in Built-in Mode
+ * (excludes Windows-companion-only capture actions such as "screenshot" and "screenshot_translate").
+ */
+export function isInAppToolbarButton(id: string): id is BuiltInToolbarButtonId {
+	return !IN_APP_EXCLUDED_BUTTONS.has(id) && Object.prototype.hasOwnProperty.call(BUILTIN_TOOLBAR_META, id);
+}
+
 /**
  * Returns the normalized, deduplicated toolbar button order for the cross-platform
- * in-app overlay, filtering out Windows-companion-only actions ("screenshot").
+ * in-app overlay, filtering out Windows-companion-only actions ("screenshot", "screenshot_translate").
  */
 export function getBuiltInToolbarButtons(order: readonly ToolbarButtonId[]): ToolbarButtonId[] {
-	return normalizeToolbarOrder(order).filter((id) => id !== "screenshot");
+	return normalizeToolbarOrder(order).filter((id) => isInAppToolbarButton(id));
+}
+
+/**
+ * Downscales image dimensions so the longest edge is `<= maxEdge` while preserving aspect ratio.
+ * Never upscales smaller images and clamps degenerate inputs safely to at least `1x1`.
+ */
+export function computeImageScaleDimensions(width: number, height: number, maxEdge: number): ImageScaleDimensions {
+	const safeW = Number.isFinite(width) && width > 0 ? Math.max(1, Math.round(width)) : 1;
+	const safeH = Number.isFinite(height) && height > 0 ? Math.max(1, Math.round(height)) : 1;
+	const safeMax = Number.isFinite(maxEdge) && maxEdge >= 1 ? Math.floor(maxEdge) : 1;
+
+	const longest = Math.max(safeW, safeH);
+	if (longest <= safeMax) {
+		return { width: safeW, height: safeH, scaled: false };
+	}
+
+	const scale = safeMax / longest;
+	const scaledW = Math.max(1, Math.min(safeMax, Math.round(safeW * scale)));
+	const scaledH = Math.max(1, Math.min(safeMax, Math.round(safeH * scale)));
+	return { width: scaledW, height: scaledH, scaled: true };
 }
 
 /**
@@ -189,7 +232,7 @@ export function clampDraggedPosition(x: number, y: number, overlaySize: SizeBox,
 
 /**
  * Resolves the built-in hover sub-action for a primary toolbar button, filtering out
- * disabled hover mode, self-pairings, and Windows-companion-only actions ("screenshot").
+ * disabled hover mode, self-pairings, and Windows-companion-only actions ("screenshot", "screenshot_translate").
  */
 export function resolveBuiltInHoverSubAction(
 	hostId: BuiltInToolbarButtonId,
@@ -198,7 +241,7 @@ export function resolveBuiltInHoverSubAction(
 	if (!settings.toolbarHoverEnabled) return null;
 	const normalized = normalizeToolbarHoverMap(settings.toolbarHoverMap);
 	const subId = normalized[hostId];
-	if (!subId || subId === hostId || subId === "screenshot") return null;
+	if (!subId || subId === hostId || !isInAppToolbarButton(subId)) return null;
 	return subId;
 }
 

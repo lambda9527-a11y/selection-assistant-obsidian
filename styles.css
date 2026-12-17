@@ -1563,6 +1563,10 @@
 	user-select: text;
 }
 
+.sa-inapp-card-text.is-interrupted {
+	opacity: 0.62;
+}
+
 .sa-inapp-card-body .sa-md-p {
 	margin: 0 0 0.32em;
 }
@@ -1727,6 +1731,18 @@
 	color: var(--sa-danger-text, #ffffff);
 }
 
+.sa-inapp-error-action-btn {
+	flex-shrink: 0;
+	background: var(--sa-accent, var(--interactive-accent));
+	border-color: transparent;
+	color: var(--sa-accent-text, var(--text-on-accent));
+	font-weight: 600;
+}
+
+.sa-inapp-error-action-btn:hover:not(:disabled) {
+	background: var(--sa-accent-hover, var(--interactive-accent-hover));
+}
+
 .sa-inapp-card-speak-wrap {
 	position: relative;
 	display: inline-flex;
@@ -1810,7 +1826,8 @@
 .sa-inapp-card-error.is-hidden,
 .sa-inapp-card-note.is-hidden,
 .sa-inapp-card-btn.is-hidden,
-.sa-inapp-card-speak-wrap.is-hidden {
+.sa-inapp-card-speak-wrap.is-hidden,
+.sa-inapp-speak-menu-item.is-hidden {
 	display: none;
 }
 

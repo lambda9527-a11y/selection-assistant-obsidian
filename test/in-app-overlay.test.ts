@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	BUILTIN_TOOLBAR_META,
+	IN_APP_EXCLUDED_BUTTONS,
 	clampDraggedPosition,
 	clampHoverPillPosition,
 	clampOverlayPosition,
+	computeImageScaleDimensions,
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
 	getCardResultNoun,
+	isInAppToolbarButton,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
 	parseInlineMarkdown,
@@ -19,18 +22,34 @@ import {
 	stripMarkdownForSpeech,
 	type BuiltInToolbarButtonId,
 } from "../src/in-app-overlay-utils.ts";
+import { readAndEncodeClipboardImage } from "../src/clipboard-image.ts";
 import { DEFAULT_SETTINGS } from "../src/policy.ts";
 import { EAST_SOLAR_TERM_SKINS, WEST_HOLIDAY_SKINS } from "../src/skins.ts";
 import type { ToolbarButtonId } from "../src/types.ts";
 
 describe("in-app overlay toolbar button normalization and collapsing", () => {
-	it("filters out screenshot while preserving normalized order and deduplicating", () => {
-		const order: ToolbarButtonId[] = ["copy", "screenshot", "translate", "copy", "speak"];
+	it("filters out screenshot and screenshot_translate while preserving normalized order and deduplicating", () => {
+		const order = [
+			"copy",
+			"screenshot",
+			"screenshot_translate",
+			"translate",
+			"copy",
+			"speak",
+		] as ToolbarButtonId[];
 		const result = getBuiltInToolbarButtons(order);
 
 		assert.deepEqual(result, ["copy", "translate", "speak", "explain", "summary", "optimize_prompt"]);
 		assert.equal(result.includes("screenshot"), false);
+		assert.equal(result.includes("screenshot_translate" as ToolbarButtonId), false);
 		assert.equal(new Set(result).size, result.length);
+
+		assert.equal(IN_APP_EXCLUDED_BUTTONS.has("screenshot"), true);
+		assert.equal(IN_APP_EXCLUDED_BUTTONS.has("screenshot_translate"), true);
+		assert.equal(isInAppToolbarButton("screenshot"), false);
+		assert.equal(isInAppToolbarButton("screenshot_translate"), false);
+		assert.equal(isInAppToolbarButton("translate"), true);
+		assert.equal(isInAppToolbarButton("unknown_btn"), false);
 	});
 
 	it("backfills all 6 built-in buttons and provides metadata for each", () => {
@@ -276,16 +295,18 @@ describe("built-in hover sub-action resolution and positioning", () => {
 		assert.equal(resolveBuiltInHoverSubAction("explain", disabled), null);
 	});
 
-	it("filters out screenshot, self-pairings, and invalid entries cleanly", () => {
+	it("filters out screenshot, screenshot_translate, self-pairings, and invalid entries cleanly", () => {
 		const settings = {
 			toolbarHoverEnabled: true,
 			toolbarHoverMap: {
 				translate: "screenshot" as ToolbarButtonId,
+				speak: "screenshot_translate" as ToolbarButtonId,
 				copy: "copy" as ToolbarButtonId,
 				explain: "summary" as ToolbarButtonId,
 			},
 		};
 		assert.equal(resolveBuiltInHoverSubAction("translate", settings), null);
+		assert.equal(resolveBuiltInHoverSubAction("speak", settings), null);
 		assert.equal(resolveBuiltInHoverSubAction("copy", settings), null);
 		assert.equal(resolveBuiltInHoverSubAction("explain", settings), "summary");
 		assert.equal(resolveBuiltInHoverSubAction("summary", settings), null);
@@ -453,5 +474,279 @@ describe("Markdown card block parser and speech stripper", () => {
 				"结束说明。",
 			].join("\n"),
 		);
+	});
+});
+
+describe("image downscale dimension helper", () => {
+	it("downscales landscape and portrait dimensions above maxEdge while preserving aspect ratio", () => {
+		assert.deepEqual(computeImageScaleDimensions(3136, 1568, 1568), {
+			width: 1568,
+			height: 784,
+			scaled: true,
+		});
+		assert.deepEqual(computeImageScaleDimensions(3000, 2000, 1568), {
+			width: 1568,
+			height: 1045,
+			scaled: true,
+		});
+		assert.deepEqual(computeImageScaleDimensions(1000, 2000, 1568), {
+			width: 784,
+			height: 1568,
+			scaled: true,
+		});
+		assert.deepEqual(computeImageScaleDimensions(2560, 1440, 1280), {
+			width: 1280,
+			height: 720,
+			scaled: true,
+		});
+	});
+
+	it("never upscales images whose longest edge is at or below maxEdge", () => {
+		assert.deepEqual(computeImageScaleDimensions(1568, 1000, 1568), {
+			width: 1568,
+			height: 1000,
+			scaled: false,
+		});
+		assert.deepEqual(computeImageScaleDimensions(800, 600, 1568), {
+			width: 800,
+			height: 600,
+			scaled: false,
+		});
+		assert.deepEqual(computeImageScaleDimensions(1, 1, 1568), {
+			width: 1,
+			height: 1,
+			scaled: false,
+		});
+	});
+
+	it("handles extreme aspect ratios and degenerate zero/negative/non-finite inputs safely", () => {
+		assert.deepEqual(computeImageScaleDimensions(10000, 1, 1568), {
+			width: 1568,
+			height: 1,
+			scaled: true,
+		});
+		assert.deepEqual(computeImageScaleDimensions(0, 0, 1568), {
+			width: 1,
+			height: 1,
+			scaled: false,
+		});
+		assert.deepEqual(computeImageScaleDimensions(-400, -200, 1568), {
+			width: 1,
+			height: 1,
+			scaled: false,
+		});
+		assert.deepEqual(computeImageScaleDimensions(Number.NaN, Number.POSITIVE_INFINITY, 1568), {
+			width: 1,
+			height: 1,
+			scaled: false,
+		});
+		assert.deepEqual(computeImageScaleDimensions(500, 300, 0), {
+			width: 1,
+			height: 1,
+			scaled: true,
+		});
+	});
+});
+
+describe("clipboard image reader and encoding ladder", () => {
+	function makeBase64OfByteLength(byteLength: number): string {
+		return Buffer.alloc(byteLength, 65).toString("base64");
+	}
+
+	function createMockWindow(opts: {
+		webClipboardRead?: () => Promise<Array<{ types: string[]; getType: (mime: string) => Promise<Blob> }>>;
+		electronPngBytes?: Uint8Array | null;
+		imageWidth?: number;
+		imageHeight?: number;
+		imageFail?: boolean;
+		onToDataURL?: (mime: string, quality: number | undefined, canvasW: number, canvasH: number) => string;
+	}): { win: Window; revokedUrls: string[]; canvasSizes: Array<{ w: number; h: number }> } {
+		const revokedUrls: string[] = [];
+		const canvasSizes: Array<{ w: number; h: number }> = [];
+		let urlCounter = 0;
+
+		class MockImage {
+			naturalWidth = opts.imageWidth ?? 800;
+			naturalHeight = opts.imageHeight ?? 600;
+			width = this.naturalWidth;
+			height = this.naturalHeight;
+			onload: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			private _src = "";
+
+			get src(): string {
+				return this._src;
+			}
+
+			set src(value: string) {
+				this._src = value;
+				if (!value) return;
+				queueMicrotask(() => {
+					if (opts.imageFail) {
+						this.onerror?.();
+					} else {
+						this.onload?.();
+					}
+				});
+			}
+		}
+
+		const mockCtx = {
+			imageSmoothingEnabled: false,
+			imageSmoothingQuality: "low" as ImageSmoothingQuality,
+			fillStyle: "",
+			clearRect() {},
+			fillRect() {},
+			drawImage() {},
+		};
+
+		const mockWin = {
+			navigator: {
+				clipboard: opts.webClipboardRead ? { read: opts.webClipboardRead } : undefined,
+			},
+			require: (id: string) => {
+				if (id !== "electron") throw new Error("unexpected module");
+				return {
+					clipboard: {
+						readImage: () => ({
+							isEmpty: () => !opts.electronPngBytes || opts.electronPngBytes.byteLength === 0,
+							toPNG: () => opts.electronPngBytes ?? new Uint8Array(0),
+						}),
+					},
+				};
+			},
+			URL: {
+				createObjectURL: () => `blob:mock-${++urlCounter}`,
+				revokeObjectURL: (u: string) => {
+					revokedUrls.push(u);
+				},
+			},
+			Image: MockImage,
+			document: {
+				createElement: (tag: string) => {
+					assert.equal(tag, "canvas");
+					let width = 0;
+					let height = 0;
+					return {
+						get width() {
+							return width;
+						},
+						set width(v: number) {
+							width = v;
+							if (v > 0 && height > 0) canvasSizes.push({ w: width, h: height });
+						},
+						get height() {
+							return height;
+						},
+						set height(v: number) {
+							height = v;
+							if (width > 0 && v > 0) canvasSizes.push({ w: width, h: height });
+						},
+						getContext: (kind: string) => (kind === "2d" ? mockCtx : null),
+						toDataURL: (mime: string, quality?: number) => {
+							if (opts.onToDataURL) {
+								return opts.onToDataURL(mime, quality, width, height);
+							}
+							return `data:image/png;base64,${makeBase64OfByteLength(1024)}`;
+						},
+					};
+				},
+			},
+		};
+
+		return { win: mockWin as unknown as Window, revokedUrls, canvasSizes };
+	}
+
+	it("returns a clear error when neither Web Clipboard nor Electron has image pixels", async () => {
+		const { win } = createMockWindow({
+			webClipboardRead: async () => [{ types: ["text/plain"], getType: async () => new Blob(["hello"]) }],
+			electronPngBytes: null,
+		});
+		const res = await readAndEncodeClipboardImage(win);
+		assert.equal(res.ok, false);
+		if (!res.ok) {
+			assert.match(res.reason, /剪贴板中未检测到图片像素数据/);
+		}
+	});
+
+	it("returns lossless PNG when encoded size is <= 250KB and always revokes object URL", async () => {
+		const smallBase64 = makeBase64OfByteLength(120 * 1024);
+		const { win, revokedUrls } = createMockWindow({
+			webClipboardRead: async () => [
+				{
+					types: ["image/png"],
+					getType: async () => new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }),
+				},
+			],
+			imageWidth: 3136,
+			imageHeight: 1568,
+			onToDataURL: (mime) => {
+				assert.equal(mime, "image/png");
+				return `data:image/png;base64,${smallBase64}`;
+			},
+		});
+
+		const res = await readAndEncodeClipboardImage(win);
+		assert.deepEqual(res, {
+			ok: true,
+			mimeType: "image/png",
+			base64: smallBase64,
+			width: 1568,
+			height: 784,
+		});
+		assert.deepEqual(revokedUrls, ["blob:mock-1"]);
+	});
+
+	it("falls back from Web Clipboard error to Electron and walks JPEG q=0.85 -> q=0.75 -> 1280px q=0.72", async () => {
+		const calls: Array<{ mime: string; quality: number | undefined; w: number; h: number }> = [];
+		const finalBase64 = makeBase64OfByteLength(180 * 1024);
+
+		const { win, revokedUrls } = createMockWindow({
+			webClipboardRead: async () => {
+				throw new Error("NotAllowedError");
+			},
+			electronPngBytes: new Uint8Array([137, 80, 78, 71]),
+			imageWidth: 2560,
+			imageHeight: 1440,
+			onToDataURL: (mime, quality, w, h) => {
+				calls.push({ mime, quality, w, h });
+				if (mime === "image/png") {
+					return `data:image/png;base64,${makeBase64OfByteLength(300 * 1024)}`;
+				}
+				if (quality === 0.85) {
+					return `data:image/jpeg;base64,${makeBase64OfByteLength(620 * 1024)}`;
+				}
+				if (quality === 0.75) {
+					return `data:image/jpeg;base64,${makeBase64OfByteLength(680 * 1024)}`;
+				}
+				return `data:image/jpeg;base64,${finalBase64}`;
+			},
+		});
+
+		const res = await readAndEncodeClipboardImage(win);
+		assert.deepEqual(res, {
+			ok: true,
+			mimeType: "image/jpeg",
+			base64: finalBase64,
+			width: 1280,
+			height: 720,
+		});
+		assert.deepEqual(calls, [
+			{ mime: "image/png", quality: undefined, w: 1568, h: 882 },
+			{ mime: "image/jpeg", quality: 0.85, w: 1568, h: 882 },
+			{ mime: "image/jpeg", quality: 0.75, w: 1568, h: 882 },
+			{ mime: "image/jpeg", quality: 0.72, w: 1280, h: 720 },
+		]);
+		assert.deepEqual(revokedUrls, ["blob:mock-1"]);
+	});
+
+	it("revokes object URL even when image decoding fails", async () => {
+		const { win, revokedUrls } = createMockWindow({
+			electronPngBytes: new Uint8Array([1, 2, 3, 4]),
+			imageFail: true,
+		});
+		const res = await readAndEncodeClipboardImage(win);
+		assert.equal(res.ok, false);
+		assert.deepEqual(revokedUrls, ["blob:mock-1"]);
 	});
 });

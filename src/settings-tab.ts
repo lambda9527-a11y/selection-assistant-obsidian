@@ -1,5 +1,5 @@
 import { App, DropdownComponent, Notice, PluginSettingTab, SecretComponent, Setting, SliderComponent, TextComponent, ToggleComponent } from "obsidian";
-import { DEFAULT_SCREENSHOT_HOTKEY, parseHotkeySpec } from "./capture-paths.ts";
+import { DEFAULT_SCREENSHOT_HOTKEY, parseHotkeySpec, parseOptionalHotkeySpec } from "./capture-paths.ts";
 import { ANTHROPIC_ENDPOINT, DEFAULT_CLAUDE_MODEL, DEFAULT_OPENAI_ENDPOINT, DEFAULT_OPENAI_MODEL, type Connection } from "./connection.ts";
 import type { HelperStatusSnapshot } from "./helper-bridge.ts";
 import { corsSafeFetch } from "./http.ts";
@@ -31,6 +31,7 @@ import {
 	MIN_TOOLBAR_SCALE,
 	normalizeHexColor,
 	normalizeProcessList,
+	normalizeScreenshotTranslateEngine,
 	normalizeSherpaSpeakerId,
 	normalizeSherpaThreads,
 	normalizeToolbarHoverMap,
@@ -58,10 +59,12 @@ import {
 	getSettingsTabMeta,
 	normalizeCompanionReleaseTag,
 	normalizeHelperExePath,
+	normalizeSettingsTabId,
 	SETTINGS_TABS,
 	type SettingsTabId,
 } from "./settings-tabs-meta.ts";
 import type {
+	ApiFormat,
 	CustomTranslationSkill,
 	CustomTtsModelEntry,
 	SelectionAssistantSettings,
@@ -95,6 +98,7 @@ const TOOLBAR_BUTTON_LABELS: Record<ToolbarButtonId, { icon: string; name: strin
 	speak: { icon: "♪", name: "朗读" },
 	summary: { icon: "≡", name: "总结" },
 	optimize_prompt: { icon: "✦", name: "提示词优化" },
+	screenshot_translate: { icon: "🌐", name: "截图翻译" },
 };
 const IGNORED_HOTKEY_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "OS"]);
 const NAMED_HOTKEY_KEYS = new Set(["PrintScreen", "Insert", "Home", "End", "PageUp", "PageDown"]);
@@ -151,6 +155,10 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	private discoveredSkillsListEl?: HTMLElement;
 	private skinPreviewPills: Array<{ el: HTMLElement; isAccent: boolean; skinText: string }> = [];
 	private hotkeyStatusEl?: HTMLElement;
+	private translateHotkeyStatusEl?: HTMLElement;
+	private ocrLangWrapEl?: HTMLElement;
+	private lastOcrSig = "";
+	private visionProfileEl?: HTMLElement;
 	private skinGalleryEl?: HTMLElement;
 	private skinSummaryEl?: HTMLElement;
 	private saveDirSetting?: Setting;
@@ -159,7 +167,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	private helperPathSetting?: Setting;
 	private helperPathText?: TextComponent;
 	private activeSolarSeason: SolarSeason = "all";
-	private recordingHotkey = false;
+	private recordingHotkeyTarget: "screenshot" | "screenshot_translate" | null = null;
 	private unsubscribeDiag?: () => void;
 	private unsubscribeUiPrefs?: () => void;
 	private ttsEngineDropdown?: DropdownComponent;
@@ -174,6 +182,19 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	constructor(app: App, plugin: SelectionAssistantPlugin) {
 		super(app, plugin);
 		this.plugin = plugin;
+	}
+
+	openToTab(tab: SettingsTabId): void {
+		const target = normalizeSettingsTabId(tab);
+		if (this.isVisible) {
+			if (this.activeTab === target) {
+				this.scrollPanelIntoView();
+			} else {
+				this.selectTab(target, { scrollTop: true });
+			}
+		} else {
+			this.activeTab = target;
+		}
 	}
 
 	hide(): void {
@@ -236,6 +257,10 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.helperPathSetting = undefined;
 		this.helperPathText = undefined;
 		this.hotkeyStatusEl = undefined;
+		this.translateHotkeyStatusEl = undefined;
+		this.ocrLangWrapEl = undefined;
+		this.lastOcrSig = "";
+		this.visionProfileEl = undefined;
 		this.ttsEngineDropdown = undefined;
 		this.ttsStatusBannerEl = undefined;
 		this.ttsCatalogEl = undefined;
@@ -482,6 +507,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			} else if (this.activeTab === "screenshot") {
 				this.renderCompanionBanner();
 				this.helperPathSetting?.setDesc(this.formatHelperPathDesc());
+				this.refreshOcrLanguageSectionIfChanged();
 			}
 		});
 		this.unsubscribeUiPrefs = this.plugin.onUiPrefsUpdated(() => {
@@ -707,7 +733,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		}
 
 		const screenshotSummary = companionRunning
-			? `快捷键 ${s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY} · 窗口聚焦${s.screenshotWindowFocusEnabled ? "开启" : "关闭"}`
+			? `快捷键 ${s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY} · 截图翻译：${s.screenshotTranslateEngine === "vision_llm" ? "视觉模型" : "本地 OCR"}`
 			: process.platform === "win32"
 				? "内置模式 · 跨应用划词与截图需手动安装 Windows 伴生程序"
 				: "仅支持 Windows 伴生程序";
@@ -974,6 +1000,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		);
 
 		let hotkeyText: TextComponent | undefined;
+		let translateHotkeyText: TextComponent | undefined;
 		const hotkeySetting = new Setting(containerEl)
 			.setName("视频/无文本画面唤起快捷键")
 			.setDesc("在视频播放器、图片或任意无文本区域按下此快捷键唤起精简截图浮栏（不触发播放器暂停/全屏）。支持自定义，例如 Ctrl+Shift+A、Alt+Shift+S 或 F9。")
@@ -987,16 +1014,26 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 							this.setHotkeyStatus(spec.error || "快捷键格式无效", true);
 							return;
 						}
+						if (
+							s.screenshotTranslateHotkey &&
+							spec.normalized.toLowerCase() === s.screenshotTranslateHotkey.toLowerCase()
+						) {
+							this.setHotkeyStatus(
+								`不能与截图翻译快捷键（${s.screenshotTranslateHotkey}）冲突，请先修改或清空其中之一`,
+								true,
+							);
+							return;
+						}
 						s.screenshotHotkey = spec.normalized;
 						this.setHotkeyStatus(`已生效：${spec.normalized}`, false);
 						void this.saveAndSyncHelper();
 					});
 				t.inputEl.addEventListener("keydown", (ev) => {
-					if (!this.recordingHotkey) return;
+					if (this.recordingHotkeyTarget !== "screenshot") return;
 					ev.preventDefault();
 					ev.stopPropagation();
 					if (ev.key === "Escape") {
-						this.stopHotkeyRecording("已取消录入");
+						this.stopHotkeyRecording("已取消录入", "screenshot");
 						return;
 					}
 					const combo = this.keyboardEventToHotkey(ev);
@@ -1006,29 +1043,43 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 						this.setHotkeyStatus(spec.error || "请包含修饰键与主键", true);
 						return;
 					}
+					if (
+						s.screenshotTranslateHotkey &&
+						spec.normalized.toLowerCase() === s.screenshotTranslateHotkey.toLowerCase()
+					) {
+						this.setHotkeyStatus(
+							`不能与截图翻译快捷键（${s.screenshotTranslateHotkey}）冲突，请换一个组合键`,
+							true,
+						);
+						return;
+					}
 					s.screenshotHotkey = spec.normalized;
 					t.setValue(spec.normalized);
-					this.stopHotkeyRecording(`已录入并生效：${spec.normalized}`);
+					this.stopHotkeyRecording(`已录入并生效：${spec.normalized}`, "screenshot");
 					void this.saveAndSyncHelper();
 				});
 				t.inputEl.addEventListener("blur", () => {
-					if (this.recordingHotkey) {
-						this.stopHotkeyRecording("");
+					if (this.recordingHotkeyTarget === "screenshot") {
+						this.stopHotkeyRecording("", "screenshot");
 					}
 				});
 			})
 			.addButton((btn) =>
 				btn.setButtonText("按键录入").onClick(() => {
-					this.recordingHotkey = true;
-					this.plugin.setHotkeyCapturePaused(true);
+					this.startHotkeyRecording("screenshot");
 					hotkeyText?.inputEl.focus();
 					this.setHotkeyStatus("请直接按下目标组合键（按 Esc 取消）…", false);
 				}),
 			)
 			.addButton((btn) =>
 				btn.setButtonText("恢复默认").onClick(() => {
-					this.stopHotkeyRecording("");
+					this.stopHotkeyRecording("", "screenshot");
 					s.screenshotHotkey = DEFAULT_SCREENSHOT_HOTKEY;
+					if (s.screenshotTranslateHotkey.toLowerCase() === DEFAULT_SCREENSHOT_HOTKEY.toLowerCase()) {
+						s.screenshotTranslateHotkey = "";
+						translateHotkeyText?.setValue("");
+						this.setTranslateHotkeyStatus("因与默认截图快捷键冲突已自动清空禁用", true);
+					}
 					hotkeyText?.setValue(DEFAULT_SCREENSHOT_HOTKEY);
 					this.setHotkeyStatus(`已恢复默认：${DEFAULT_SCREENSHOT_HOTKEY}`, false);
 					void this.saveAndSyncHelper();
@@ -1048,6 +1099,253 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			"按住 Alt 并在视频或任意位置点击鼠标右键，拦截原生右键菜单并在光标旁呼出精简截图浮栏（不触发暂停或全屏）。",
 			"altRightClickToolbarEnabled",
 		);
+
+		new Setting(containerEl).setName("截图翻译").setHeading();
+
+		new Setting(containerEl)
+			.setName("截图翻译默认引擎")
+			.setDesc("可选 Windows 伴生程序下，本地 OCR 速度极快且图像像素不出本机；多模态视觉模型对数学公式、代码块、复杂排版与混合语种更强（跨平台内置模式的「剪贴板图片翻译」命令直接使用下方视觉模型配置）。")
+			.addDropdown((d) =>
+				d
+					.addOption("local_ocr", "Windows 本地 OCR（推荐，像素不出本机）")
+					.addOption("vision_llm", "多模态视觉大模型（公式/代码/多语种更强）")
+					.setValue(s.screenshotTranslateEngine)
+					.onChange((val) => {
+						s.screenshotTranslateEngine = normalizeScreenshotTranslateEngine(val);
+						void this.saveAndSyncHelper();
+					}),
+			);
+
+		this.ocrLangWrapEl = containerEl.createDiv();
+		this.renderOcrLanguageControl();
+
+		const translateHotkeySetting = new Setting(containerEl)
+			.setName("截图翻译独立快捷键")
+			.setDesc(
+				"留空表示禁用独立全局热键（仍可在截图浮栏或命令面板中发起截图翻译）。建议避开 Ctrl+Shift+T、Win+Shift+T、Alt+Shift+* 等常用系统/浏览器组合键，例如 Ctrl+Alt+Q 或 F10。",
+			)
+			.addText((t) => {
+				translateHotkeyText = t;
+				t.setPlaceholder("留空禁用（例如 Ctrl+Alt+Q）")
+					.setValue(s.screenshotTranslateHotkey)
+					.onChange((val) => {
+						const spec = parseOptionalHotkeySpec(val);
+						if (!spec.valid) {
+							this.setTranslateHotkeyStatus(spec.error || "快捷键格式无效", true);
+							return;
+						}
+						const activeShotHotkey = (s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY).toLowerCase();
+						if (spec.normalized && spec.normalized.toLowerCase() === activeShotHotkey) {
+							this.setTranslateHotkeyStatus(
+								`不能与普通截图快捷键（${s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY}）相同，请更换组合键`,
+								true,
+							);
+							return;
+						}
+						s.screenshotTranslateHotkey = spec.normalized;
+						this.setTranslateHotkeyStatus(
+							spec.normalized ? `已生效：${spec.normalized}` : "已清空禁用（不占用全局热键）",
+							false,
+						);
+						void this.saveAndSyncHelper();
+					});
+				t.inputEl.addEventListener("keydown", (ev) => {
+					if (this.recordingHotkeyTarget !== "screenshot_translate") return;
+					ev.preventDefault();
+					ev.stopPropagation();
+					if (ev.key === "Escape") {
+						this.stopHotkeyRecording("已取消录入", "screenshot_translate");
+						return;
+					}
+					const combo = this.keyboardEventToHotkey(ev);
+					if (!combo) return;
+					const spec = parseOptionalHotkeySpec(combo);
+					if (!spec.valid || !spec.normalized) {
+						this.setTranslateHotkeyStatus(spec.error || "请包含修饰键与主键", true);
+						return;
+					}
+					const activeShotHotkey = (s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY).toLowerCase();
+					if (spec.normalized.toLowerCase() === activeShotHotkey) {
+						this.setTranslateHotkeyStatus(
+							`不能与普通截图快捷键（${s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY}）相同，请换一个组合键`,
+							true,
+						);
+						return;
+					}
+					s.screenshotTranslateHotkey = spec.normalized;
+					t.setValue(spec.normalized);
+					this.stopHotkeyRecording(`已录入并生效：${spec.normalized}`, "screenshot_translate");
+					void this.saveAndSyncHelper();
+				});
+				t.inputEl.addEventListener("blur", () => {
+					if (this.recordingHotkeyTarget === "screenshot_translate") {
+						this.stopHotkeyRecording("", "screenshot_translate");
+					}
+				});
+			})
+			.addButton((btn) =>
+				btn.setButtonText("录制快捷键").onClick(() => {
+					this.startHotkeyRecording("screenshot_translate");
+					translateHotkeyText?.inputEl.focus();
+					this.setTranslateHotkeyStatus("请直接按下目标组合键（按 Esc 取消）…", false);
+				}),
+			)
+			.addButton((btn) =>
+				btn.setButtonText("清空禁用").onClick(() => {
+					this.stopHotkeyRecording("", "screenshot_translate");
+					s.screenshotTranslateHotkey = "";
+					translateHotkeyText?.setValue("");
+					this.setTranslateHotkeyStatus("已清空禁用（不占用全局热键）", false);
+					void this.saveAndSyncHelper();
+				}),
+			);
+		this.translateHotkeyStatusEl = translateHotkeySetting.descEl.createDiv({ cls: "sa-model-status" });
+
+		this.addHelperToggle(
+			containerEl,
+			"截图翻译时同时保存原图",
+			"关闭（默认）：仅执行识别与翻译，不额外写入本地图片文件；开启：将框选区域同步保存到上方截图默认保存目录。",
+			"screenshotTranslateSaveImage",
+		);
+
+		new Setting(containerEl)
+			.setName("视觉模型复用主翻译连接")
+			.setDesc("开启（默认）：多模态视觉引擎与剪贴板图片翻译复用「翻译服务」中的 Endpoint、API Key 与模型（调用时自动省略 reasoning_effort）；关闭：独立配置视觉专用模型连接。")
+			.addToggle((t) =>
+				t.setValue(s.screenshotVisionUseMain).onChange((val) => {
+					void (async () => {
+						s.screenshotVisionUseMain = val;
+						await this.plugin.saveSettings();
+						this.renderVisionProfileControls();
+					})();
+				}),
+			);
+
+		this.visionProfileEl = containerEl.createDiv({ cls: "sa-vision-profile-section" });
+		this.renderVisionProfileControls();
+	}
+
+	private computeOcrSig(): string {
+		const st = this.plugin.getHelperStatus();
+		return `${st.state}|${st.ocrAvailable ? "1" : "0"}|${st.ocrLanguages.join(",")}`;
+	}
+
+	private refreshOcrLanguageSectionIfChanged(): void {
+		const nextSig = this.computeOcrSig();
+		if (nextSig !== this.lastOcrSig) {
+			this.renderOcrLanguageControl();
+		}
+	}
+
+	private renderOcrLanguageControl(): void {
+		const wrap = this.ocrLangWrapEl;
+		if (!wrap) return;
+		wrap.empty();
+		this.lastOcrSig = this.computeOcrSig();
+
+		const s = this.plugin.settings;
+		const st = this.plugin.getHelperStatus();
+		const langs = st.ocrLanguages;
+
+		let desc: string;
+		let warn = false;
+		if (st.ocrAvailable && langs.length > 0) {
+			desc = `已检测到 ${langs.length} 个 Windows 本地 OCR 语言包（${langs.join("、")}）。选「自动」时优先匹配主/副目标语种。`;
+		} else if (!this.plugin.isCompanionRunning()) {
+			desc = "当前运行在内置模式，Windows 本地 OCR 需手动配置可选 Windows 伴生程序；启动伴生程序后将自动检测系统已安装的 OCR 语言包（内置模式仍支持跨平台「剪贴板图片翻译」命令）。";
+		} else {
+			desc = "未检测到可用的 Windows 本地 OCR 语言包。请在 Windows「设置 → 时间和语言 → 语言」中安装语言包，或切换为多模态视觉大模型。";
+			warn = true;
+		}
+
+		const ocrSetting = new Setting(wrap)
+			.setName("Windows OCR 语言包")
+			.setDesc(desc)
+			.addDropdown((d) => {
+				d.addOption("auto", "自动（跟随主/副目标语种）");
+				for (const lang of langs) {
+					d.addOption(lang, lang);
+				}
+				const savedLang = (s.screenshotOcrLanguage || "auto").trim() || "auto";
+				if (savedLang !== "auto" && !langs.includes(savedLang)) {
+					d.addOption(savedLang, `${savedLang}（当前未检测到）`);
+				}
+				d.setValue(savedLang).onChange((val) => {
+					s.screenshotOcrLanguage = val || "auto";
+					void this.saveAndSyncHelper();
+				});
+			});
+		if (warn) {
+			ocrSetting.descEl.addClass("mod-warning");
+		}
+	}
+
+	private renderVisionProfileControls(): void {
+		const wrap = this.visionProfileEl;
+		if (!wrap) return;
+		wrap.empty();
+
+		const s = this.plugin.settings;
+		if (s.screenshotVisionUseMain) return;
+
+		const isOpenAI = s.screenshotVisionApiFormat === "openai";
+
+		new Setting(wrap)
+			.setName("视觉 API 格式")
+			.setDesc("独立视觉连接使用的接口协议格式（OpenAI-compatible 或 Anthropic）。")
+			.addDropdown((d) =>
+				d
+					.addOption("openai", "OpenAI-compatible")
+					.addOption("anthropic", "Anthropic")
+					.setValue(s.screenshotVisionApiFormat)
+					.onChange((val) => {
+						void (async () => {
+							s.screenshotVisionApiFormat = val as ApiFormat;
+							await this.plugin.saveSettings();
+							this.renderVisionProfileControls();
+						})();
+					}),
+			);
+
+		new Setting(wrap)
+			.setName("视觉 Endpoint")
+			.setDesc(
+				isOpenAI
+					? `视觉模型的 OpenAI 兼容基础 URL，例如 ${DEFAULT_OPENAI_ENDPOINT} 或 https://api.openai.com/v1`
+					: `留空使用 Anthropic 官方接口 (${ANTHROPIC_ENDPOINT})，或填写兼容代理地址。`,
+			)
+			.addText((t) =>
+				t
+					.setPlaceholder(isOpenAI ? DEFAULT_OPENAI_ENDPOINT : ANTHROPIC_ENDPOINT)
+					.setValue(s.screenshotVisionEndpoint)
+					.onChange((val) => {
+						s.screenshotVisionEndpoint = val.trim();
+						void this.plugin.saveSettings();
+					}),
+			);
+
+		new Setting(wrap)
+			.setName("视觉 API Key (Secret)")
+			.setDesc("保存在 Obsidian Secret Storage 中，专用于独立视觉模型请求。绝不通过明文 http:// 发往非本机地址。")
+			.addComponent((el) =>
+				new SecretComponent(this.app, el).setValue(s.screenshotVisionApiKeySecret).onChange((val) => {
+					s.screenshotVisionApiKeySecret = val ?? "";
+					void this.plugin.saveSettings();
+				}),
+			);
+
+		new Setting(wrap)
+			.setName("视觉模型名")
+			.setDesc("填写支持图像输入（Vision / 多模态）的模型名称。")
+			.addText((t) =>
+				t
+					.setPlaceholder(isOpenAI ? "例如 gpt-4o-mini / qwen2.5-vl-72b" : DEFAULT_CLAUDE_MODEL)
+					.setValue(s.screenshotVisionModel)
+					.onChange((val) => {
+						s.screenshotVisionModel = val.trim();
+						void this.plugin.saveSettings();
+					}),
+			);
 	}
 
 	private renderAppearanceTab(containerEl: HTMLElement): void {
@@ -1450,7 +1748,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 					for (const lang of LANGUAGES) d.addOption(lang.code, lang.label);
 					d.setValue(s[field.key]).onChange((val) => {
 						s[field.key] = val;
-						void this.plugin.saveSettings();
+						void this.saveAndSyncHelper();
 					});
 				});
 		}
@@ -2953,12 +3251,32 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.hotkeyStatusEl.toggleClass("mod-warning", warn);
 	}
 
-	private stopHotkeyRecording(msg: string): void {
-		if (this.recordingHotkey) {
-			this.recordingHotkey = false;
+	private setTranslateHotkeyStatus(msg: string, warn: boolean): void {
+		if (!this.translateHotkeyStatusEl) return;
+		this.translateHotkeyStatusEl.setText(msg);
+		this.translateHotkeyStatusEl.toggleClass("mod-warning", warn);
+	}
+
+	private startHotkeyRecording(target: "screenshot" | "screenshot_translate"): void {
+		const wasRecording = this.recordingHotkeyTarget !== null;
+		this.recordingHotkeyTarget = target;
+		if (!wasRecording) {
+			this.plugin.setHotkeyCapturePaused(true);
+		}
+	}
+
+	private stopHotkeyRecording(msg: string, target?: "screenshot" | "screenshot_translate"): void {
+		const active = this.recordingHotkeyTarget;
+		if (active !== null && (!target || active === target)) {
+			this.recordingHotkeyTarget = null;
 			this.plugin.setHotkeyCapturePaused(false);
 		}
-		if (msg) this.setHotkeyStatus(msg, false);
+		if (!msg) return;
+		if (target === "screenshot_translate") {
+			this.setTranslateHotkeyStatus(msg, false);
+		} else {
+			this.setHotkeyStatus(msg, false);
+		}
 	}
 
 	private keyboardEventToHotkey(ev: KeyboardEvent): string | null {
@@ -3058,6 +3376,13 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		addRow("可选 Windows 伴生", helperText, helperStatus);
 		addRow("绑定翻译目的地", modelSummary, connRes.ok ? "ok" : "warn");
 		if (this.plugin.isCompanionRunning()) {
+			addRow(
+				"Windows 本地 OCR",
+				st.ocrAvailable
+					? `可用（${st.ocrLanguages.length} 个语言包：${st.ocrLanguages.join(", ")}）`
+					: "未检测到语言包",
+				st.ocrAvailable ? "ok" : "warn",
+			);
 			addRow("本地 TTS 人声数", `${st.voices.length} 个（System.Speech）`, st.voices.length > 0 ? "ok" : "warn");
 			const sherpaRes = this.plugin.getActiveSherpaResolution();
 			let sherpaText = "未启用（使用 System.Speech）";

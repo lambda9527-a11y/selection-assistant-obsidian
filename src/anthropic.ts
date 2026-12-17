@@ -1,7 +1,18 @@
 import { buildApiHeaders, type Connection } from "./connection.ts";
-import { errorDetail, stripThinking } from "./openai.ts";
-import { sseData } from "./sse.ts";
-import { TranslationCancelled, type FetchFn, type Prompt, type TranslateResult, type TranslationJob } from "./types.ts";
+import {
+	clearModelCapabilityCaches,
+	errorDetail,
+	httpStatusToErrorKind,
+	isModelVisionMarkedUnsupported,
+	isVisionUnsupportedError,
+	markModelVisionUnsupported,
+	stripThinking,
+	VISION_UNSUPPORTED_MESSAGE,
+} from "./openai.ts";
+import { raceWithAbort, sseData } from "./sse.ts";
+import { ApiError, TranslationCancelled, type FetchFn, type Prompt, type TranslateResult, type TranslationJob } from "./types.ts";
+
+export { clearModelCapabilityCaches, isVisionUnsupportedError };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
@@ -19,14 +30,32 @@ export function translateWithAnthropic(
 	const controller = new AbortController();
 
 	const result = (async (): Promise<TranslateResult> => {
+		const hasImage = Boolean(prompt.image);
+		if (hasImage && isModelVisionMarkedUnsupported(conn)) {
+			throw new ApiError(VISION_UNSUPPORTED_MESSAGE, "vision_unsupported", 400);
+		}
+
 		const headers = buildApiHeaders(conn, true);
+		const userContent = prompt.image
+			? [
+					{
+						type: "image",
+						source: {
+							type: "base64",
+							media_type: prompt.image.mimeType,
+							data: prompt.image.base64,
+						},
+					},
+					{ type: "text", text: prompt.user },
+				]
+			: prompt.user;
 
 		const payload = {
 			model: conn.model,
 			max_tokens: conn.maxTokens ?? 4096,
 			stream: true,
 			system: prompt.system,
-			messages: [{ role: "user", content: prompt.user }],
+			messages: [{ role: "user", content: userContent }],
 		};
 
 		let text = "";
@@ -40,13 +69,27 @@ export function translateWithAnthropic(
 				signal: controller.signal,
 			});
 			if (!res.ok) {
-				const detail = errorDetail(await res.text().catch(() => ""));
-				throw new Error(`${conn.endpoint} 返回错误 ${res.status}${detail ? `: ${detail}` : ""}`);
+				const rawError = await raceWithAbort(res.text(), controller.signal).catch(() => "");
+				if (hasImage && isVisionUnsupportedError(res.status, rawError)) {
+					markModelVisionUnsupported(conn);
+					throw new ApiError(VISION_UNSUPPORTED_MESSAGE, "vision_unsupported", res.status);
+				}
+				const detail = errorDetail(rawError);
+				throw new ApiError(
+					`${conn.endpoint} 返回错误 ${res.status}${detail ? `: ${detail}` : ""}`,
+					httpStatusToErrorKind(res.status),
+					res.status,
+				);
 			}
 
-			if (res.body && (res.headers.get("content-type") ?? "").includes("text/event-stream")) {
-				for await (const data of sseData(res.body)) {
-					if (!data || data === "[DONE]") continue;
+			if (res.body && (res.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
+				let sawMessageStop = false;
+				for await (const data of sseData(res.body, controller.signal)) {
+					if (!data) continue;
+					if (data === "[DONE]") {
+						sawMessageStop = true;
+						break;
+					}
 					let parsed: unknown;
 					try {
 						parsed = JSON.parse(data);
@@ -57,20 +100,37 @@ export function translateWithAnthropic(
 					if (parsed.type === "error") {
 						const errObj = isRecord(parsed.error) ? parsed.error : null;
 						const errMsg = typeof errObj?.message === "string" ? errObj.message : "Anthropic API stream error";
-						throw new Error(errMsg);
+						throw new ApiError(errMsg, "stream");
+					}
+					if (parsed.type === "message_stop") {
+						sawMessageStop = true;
+						break;
 					}
 					const delta = isRecord(parsed.delta) ? parsed.delta : null;
 					if (parsed.type === "content_block_delta" && delta?.type === "text_delta" && typeof delta.text === "string") {
 						text += delta.text;
 						onText(delta.text);
 					}
-					if (parsed.type === "message_delta" && typeof delta?.stop_reason === "string") {
+					if (parsed.type === "message_delta" && typeof delta?.stop_reason === "string" && delta.stop_reason.length > 0) {
 						stopReason = delta.stop_reason;
 					}
 				}
+				if (!sawMessageStop && !stopReason) {
+					throw new ApiError("流式输出意外中断（连接提前关闭），请重试。", "stream");
+				}
 			} else {
-				const parsed: unknown = await res.json();
+				const parsed: unknown = await raceWithAbort(res.json(), controller.signal);
 				if (isRecord(parsed)) {
+					if (parsed.type === "error" || parsed.error) {
+						const errObj = isRecord(parsed.error) ? parsed.error : null;
+						const detail =
+							typeof errObj?.message === "string"
+								? errObj.message
+								: typeof parsed.error === "string"
+									? parsed.error
+									: "Anthropic API stream error";
+						throw new ApiError(detail, "stream");
+					}
 					stopReason = typeof parsed.stop_reason === "string" ? parsed.stop_reason : null;
 					const blocks = Array.isArray(parsed.content) ? parsed.content : [];
 					text = blocks
@@ -81,13 +141,14 @@ export function translateWithAnthropic(
 			}
 		} catch (err) {
 			if (controller.signal.aborted) throw new TranslationCancelled();
-			if (err instanceof TypeError) throw new Error(`无法连接 ${conn.endpoint}: ${err.message}`);
+			if (err instanceof TypeError) throw new ApiError(`无法连接 ${conn.endpoint}: ${err.message}`, "network");
+			if (err instanceof DOMException) throw new ApiError(`流式连接中断: ${err.message}`, "stream");
 			throw err;
 		}
 
-		if (stopReason === "refusal") throw new Error("模型拒绝了本次翻译请求。");
+		if (stopReason === "refusal") throw new ApiError("模型拒绝了本次翻译请求。", "content_filter");
 		text = stripThinking(text).trim();
-		if (!text) throw new Error("模型返回了空译文。");
+		if (!text) throw new ApiError("模型返回了空译文。", "empty");
 		return { text, truncated: stopReason === "max_tokens" };
 	})();
 

@@ -2,14 +2,28 @@ import { FileSystemAdapter, Notice, Plugin } from "obsidian";
 import {
 	DEFAULT_SCREENSHOT_HOTKEY,
 	normalizeHotkeyString,
+	normalizeOptionalHotkeyString,
 	resolveEffectiveScreenshotDir,
 } from "./capture-paths.ts";
+import { readAndEncodeClipboardImage } from "./clipboard-image.ts";
 import { normalizeSkinCategory, normalizeSkinId } from "./skins.ts";
-import { resolveConnection, resolveEndpoint, type ApiKeys, type Connection, type Endpoint } from "./connection.ts";
+import {
+	resolveConnection,
+	resolveEndpoint,
+	resolveVisionConnection,
+	type ApiKeys,
+	type Connection,
+	type Endpoint,
+} from "./connection.ts";
 import { detectLanguage, type Detection } from "./detect.ts";
 import { HelperBridge, type HelperStatusSnapshot } from "./helper-bridge.ts";
-import { InAppOverlayManager, InAppSpeechController } from "./in-app-overlay.ts";
-import { getLanguage, resolveSmartTargetLanguage, type Language } from "./languages.ts";
+import {
+	InAppOverlayManager,
+	InAppSpeechController,
+	type InAppCardErrorAction,
+	type InAppSettingsTabTarget,
+} from "./in-app-overlay.ts";
+import { getLanguage, LANGUAGES, resolveSmartTargetLanguage, type Language } from "./languages.ts";
 import {
 	probeObsidianContentRect,
 	probeObsidianSelection,
@@ -32,6 +46,7 @@ import {
 import {
 	canOfferReplace,
 	clampScale,
+	classifyTranslationError,
 	DEFAULT_SETTINGS,
 	DiagnosticBuffer,
 	MAX_FONT_SCALE,
@@ -41,6 +56,7 @@ import {
 	normalizeCustomTtsModels,
 	normalizeHexColor,
 	normalizeProcessList,
+	normalizeScreenshotTranslateEngine,
 	normalizeSherpaSpeakerId,
 	normalizeSherpaThreads,
 	normalizeTtsEngine,
@@ -48,6 +64,7 @@ import {
 } from "./policy.ts";
 import { isWordLookupCandidate } from "./prompt.ts";
 import { SelectionAssistantSettingTab } from "./settings-tab.ts";
+import type { SettingsTabId } from "./settings-tabs-meta.ts";
 import {
 	discoverLocalSkills,
 	normalizeCustomPrompt,
@@ -56,15 +73,30 @@ import {
 	resolveActiveTranslationSkills,
 	type DiscoveredSkill,
 } from "./translation-skills.ts";
-import { startSelectionTranslation } from "./translator.ts";
+import { startImageTranslation, startSelectionTranslation } from "./translator.ts";
+import {
+	DEFAULT_IDLE_TIMEOUT_MS,
+	DEFAULT_MAX_REASONING_WITHOUT_TEXT_MS,
+	DEFAULT_MAX_TOTAL_TIMEOUT_MS,
+	DEFAULT_STREAM_STALL_NOTICE_MS,
+	DEFAULT_STREAM_STALL_TIMEOUT_MS,
+	DEFAULT_VISION_IDLE_TIMEOUT_MS,
+	formatStreamTimeoutMessage,
+	StreamWatchdog,
+	type StreamTimeoutReason,
+} from "./stream-watchdog.ts";
 import {
 	TranslationCancelled,
 	type ActiveSkillInstruction,
+	type ApiFormat,
 	type CardActionMode,
+	type CardErrorAction,
 	type CustomTtsModelEntry,
 	type DiagnosticRecord,
 	type Editability,
 	type HelperEvent,
+	type ImageInput,
+	type ScreenshotTranslateEngine,
 	type SelectionAssistantSettings,
 	type SherpaTtsPayload,
 	type TranslationJob,
@@ -76,6 +108,10 @@ const CARD_ACTION_META: Record<CardActionMode, { title: string; doneEvent: strin
 	optimize_prompt: { title: "提示词优化", doneEvent: "optimized_prompt" },
 	explain: { title: "解释", doneEvent: "explained" },
 };
+
+function resolveLanguageOrDefault(code: string, fallbackCode: string): Language {
+	return getLanguage(code) ?? getLanguage(fallbackCode) ?? LANGUAGES[0];
+}
 
 function formatErrorMessage(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
@@ -102,6 +138,10 @@ function extractWindowBounds(ev: {
 	return undefined;
 }
 
+function normalizeApiFormat(val: unknown, fallback: ApiFormat): ApiFormat {
+	return val === "anthropic" || val === "openai" ? val : fallback;
+}
+
 function hydrateSettings(
 	saved: Partial<SelectionAssistantSettings> | null,
 	vaultBase: string | undefined,
@@ -109,6 +149,7 @@ function hydrateSettings(
 	const boolOr = (val: unknown, fallback: boolean): boolean => (typeof val === "boolean" ? val : fallback);
 	const trimmedStr = (val: unknown): string => (typeof val === "string" ? val.trim() : "");
 	const layout = resolveToolbarLayout(saved);
+	const screenshotHotkey = normalizeHotkeyString(saved?.screenshotHotkey, DEFAULT_SCREENSHOT_HOTKEY);
 	return {
 		migrated: layout.migrated,
 		settings: {
@@ -153,7 +194,7 @@ function hydrateSettings(
 				saved?.screenshotWindowFocusEnabled,
 				DEFAULT_SETTINGS.screenshotWindowFocusEnabled,
 			),
-			screenshotHotkey: normalizeHotkeyString(saved?.screenshotHotkey, DEFAULT_SCREENSHOT_HOTKEY),
+			screenshotHotkey,
 			screenshotHotkeyDirectCapture: boolOr(
 				saved?.screenshotHotkeyDirectCapture,
 				DEFAULT_SETTINGS.screenshotHotkeyDirectCapture,
@@ -162,21 +203,47 @@ function hydrateSettings(
 				saved?.altRightClickToolbarEnabled,
 				DEFAULT_SETTINGS.altRightClickToolbarEnabled,
 			),
+			screenshotTranslateEngine: normalizeScreenshotTranslateEngine(saved?.screenshotTranslateEngine),
+			screenshotVisionUseMain: boolOr(
+				saved?.screenshotVisionUseMain,
+				DEFAULT_SETTINGS.screenshotVisionUseMain,
+			),
+			screenshotVisionApiFormat: normalizeApiFormat(
+				saved?.screenshotVisionApiFormat,
+				DEFAULT_SETTINGS.screenshotVisionApiFormat,
+			),
+			screenshotVisionEndpoint: trimmedStr(saved?.screenshotVisionEndpoint),
+			screenshotVisionApiKeySecret: trimmedStr(saved?.screenshotVisionApiKeySecret),
+			screenshotVisionModel: trimmedStr(saved?.screenshotVisionModel),
+			screenshotTranslateHotkey: normalizeOptionalHotkeyString(saved?.screenshotTranslateHotkey, screenshotHotkey),
+			screenshotOcrLanguage: trimmedStr(saved?.screenshotOcrLanguage) || DEFAULT_SETTINGS.screenshotOcrLanguage,
+			screenshotTranslateSaveImage: boolOr(
+				saved?.screenshotTranslateSaveImage,
+				DEFAULT_SETTINGS.screenshotTranslateSaveImage,
+			),
 			blacklist: normalizeProcessList(Array.isArray(saved?.blacklist) ? saved.blacklist : DEFAULT_SETTINGS.blacklist),
 		},
 	};
 }
 
+
 interface ActiveTranslationSession {
 	token: string;
 	host: "companion" | "inapp";
+	sessionKind: "selection" | "screenshot";
 	mode: CardActionMode;
-	/** Kept strictly in volatile RAM for re-translation on target switch; cleared on dismiss/replace/cancel. */
+	lastTarget: Language;
+	/** Kept strictly in volatile RAM for re-translation / retry; references dropped on dismiss/replace/cancel. */
 	sourceText: string;
 	detection: Detection;
 	processName: string;
 	editability: Editability;
 	isObsidian: boolean;
+	screenshotEngine?: ScreenshotTranslateEngine;
+	image?: ImageInput;
+	targetWindow?: Window;
+	explicitTargetSelected?: boolean;
+	allowEngineSwitch?: boolean;
 	job?: TranslationJob;
 }
 
@@ -187,10 +254,12 @@ export default class SelectionAssistantPlugin extends Plugin {
 	private helper!: HelperBridge;
 	private inAppOverlay!: InAppOverlayManager;
 	private testSpeech!: InAppSpeechController;
+	private settingTab?: SelectionAssistantSettingTab;
 	private popoutDisposers = new Map<Window, () => void>();
 	private wasCompanionRunning = false;
 	private statusBarEl?: HTMLElement;
 	private activeSession: ActiveTranslationSession | null = null;
+	private clipboardImageSeq = 0;
 	private diagListeners = new Set<() => void>();
 	private uiPrefsListeners = new Set<() => void>();
 	private saveTimer: number | null = null;
@@ -241,6 +310,9 @@ export default class SelectionAssistantPlugin extends Plugin {
 			isDarkTheme: () => this.currentTheme() === "dark",
 			isYieldedToCompanion: () => this.isCompanionRunning(),
 			onStartAiAction: (req) => this.handleInAppAiAction(req),
+			onRetry: () => this.handleInAppRetry(),
+			onRetranslate: (targetLangCode) => this.handleInAppRetranslate(targetLangCode),
+			onOpenSettings: (tab) => this.openPluginSettings(tab),
 			onCancelAiAction: () => {
 				if (this.activeSession?.host === "inapp") {
 					this.clearActiveSession(true);
@@ -287,7 +359,8 @@ export default class SelectionAssistantPlugin extends Plugin {
 			}),
 		);
 
-		this.addSettingTab(new SelectionAssistantSettingTab(this.app, this));
+		this.settingTab = new SelectionAssistantSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		this.statusBarEl = this.addStatusBarItem();
 		this.statusBarEl.addClass("sa-status-item");
@@ -365,6 +438,29 @@ export default class SelectionAssistantPlugin extends Plugin {
 					() => this.startScreenshotCapture(),
 					"可选 Windows 伴生程序当前未运行，无法启动截图。",
 				);
+			},
+		});
+
+		this.addCommand({
+			id: "start-screenshot-translate",
+			name: "Start screenshot translation",
+			callback: () => {
+				if (!this.isCompanionRunning()) {
+					new Notice("全屏截图翻译需要可选的 Windows 伴生程序（selection-helper.exe）；内置模式可使用「Translate clipboard image」命令。");
+					return;
+				}
+				this.runWhenEnabledAndHelperReady(
+					() => this.startScreenshotTranslate(),
+					"可选 Windows 伴生程序当前未运行，无法启动截图翻译。",
+				);
+			},
+		});
+
+		this.addCommand({
+			id: "translate-clipboard-image",
+			name: "Translate clipboard image",
+			callback: () => {
+				void this.handleTranslateClipboardImage();
 			},
 		});
 
@@ -490,6 +586,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 		const theme = this.currentTheme();
 		this.inAppOverlay?.refreshAppearance();
 		if (!this.settings.enabled) {
+			this.clearActiveSession(true);
 			this.inAppOverlay?.dismissAll();
 			this.inAppOverlay?.stopSpeech();
 			this.testSpeech?.stop();
@@ -508,6 +605,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 
 	restartHelper(): void {
 		this.clearActiveSession(true);
+		this.inAppOverlay?.dismissAll();
 		this.helper.setCustomHelperPath(this.settings.helperExePath);
 		this.helper.restart(this.settings, this.currentTheme());
 	}
@@ -658,8 +756,28 @@ export default class SelectionAssistantPlugin extends Plugin {
 		return this.helper.send({ type: "start_screenshot" });
 	}
 
+	startScreenshotTranslate(): boolean {
+		return this.helper.send({ type: "start_screenshot_translate" });
+	}
+
 	showQuickToolbar(): boolean {
 		return this.helper.send({ type: "show_quick_toolbar" });
+	}
+
+	private openPluginSettings(tab: SettingsTabId): void {
+		this.clearActiveSession(true);
+		this.settingTab?.openToTab(tab);
+		const settingMgr = (
+			this.app as unknown as {
+				setting?: {
+					open?: () => void;
+					openTabById?: (id: string) => void;
+				};
+			}
+		).setting;
+		settingMgr?.open?.();
+		settingMgr?.openTabById?.(this.manifest.id);
+		this.settingTab?.openToTab(tab);
 	}
 
 	private apiKeys(): ApiKeys {
@@ -667,6 +785,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 		return {
 			anthropic: readSecret(this.settings.apiKeySecret),
 			custom: readSecret(this.settings.customApiKeySecret),
+			vision: readSecret(this.settings.screenshotVisionApiKeySecret),
 		};
 	}
 
@@ -759,7 +878,9 @@ export default class SelectionAssistantPlugin extends Plugin {
 		this.activeSession = {
 			token: `inapp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 			host: "inapp",
+			sessionKind: "selection",
 			mode: req.mode,
+			lastTarget: target,
 			sourceText: req.text,
 			detection,
 			processName: "obsidian",
@@ -768,6 +889,78 @@ export default class SelectionAssistantPlugin extends Plugin {
 		};
 
 		this.runTranslation(this.activeSession, target);
+	}
+
+	private handleInAppRetry(): void {
+		if (!this.activeSession || this.activeSession.host !== "inapp") {
+			this.inAppOverlay.failCardStream("当前会话已失效，请重新触发。", "none");
+			return;
+		}
+		this.activeSession.job?.cancel();
+		this.activeSession.job = undefined;
+		this.runTranslation(this.activeSession, this.activeSession.lastTarget);
+	}
+
+	private handleInAppRetranslate(targetLangCode: string): void {
+		if (!this.activeSession || this.activeSession.host !== "inapp") {
+			this.inAppOverlay.failCardStream("当前会话已失效，请重新触发。", "none");
+			return;
+		}
+		if (this.activeSession.mode === "optimize_prompt") return;
+		const target = getLanguage(targetLangCode);
+		if (!target) return;
+		this.activeSession.explicitTargetSelected = true;
+		this.activeSession.job?.cancel();
+		this.activeSession.job = undefined;
+		this.runTranslation(this.activeSession, target);
+	}
+
+	private async handleTranslateClipboardImage(): Promise<void> {
+		if (!this.settings.enabled) {
+			new Notice("划词助手当前已暂停，请先开启后再使用。");
+			return;
+		}
+		const seq = ++this.clipboardImageSeq;
+		const targetWin = typeof activeWindow !== "undefined" ? activeWindow : window;
+		const img = await readAndEncodeClipboardImage(targetWin);
+		if (!this.settings.enabled || seq !== this.clipboardImageSeq) {
+			return;
+		}
+		if (!img.ok) {
+			new Notice(img.reason);
+			this.recordDiagnostic({
+				event: "screenshot_translate",
+				reason: "clipboard-empty-or-unsupported",
+				processName: "obsidian",
+				strategy: "inapp",
+			});
+			return;
+		}
+
+		const primary = resolveLanguageOrDefault(this.settings.primaryTargetLanguage, "zh-Hans");
+
+		this.clearActiveSession(true);
+		this.inAppOverlay.dismissAll();
+		const session: ActiveTranslationSession = {
+			token: `inapp-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+			host: "inapp",
+			sessionKind: "screenshot",
+			screenshotEngine: "vision_llm",
+			mode: "translate",
+			lastTarget: primary,
+			sourceText: "",
+			detection: { confidence: 0 },
+			processName: "obsidian",
+			editability: "readonly",
+			isObsidian: true,
+			image: { mimeType: img.mimeType, base64: img.base64 },
+			targetWindow: targetWin,
+			explicitTargetSelected: false,
+			allowEngineSwitch: false,
+		};
+		this.activeSession = session;
+
+		this.runTranslation(session, primary);
 	}
 
 	private runWhenEnabledAndHelperReady(action: () => boolean, notRunningMessage: string): void {
@@ -874,6 +1067,18 @@ export default class SelectionAssistantPlugin extends Plugin {
 				this.handleRetranslate(ev.token, ev.targetLanguage);
 				break;
 
+			case "retry_requested":
+				this.handleRetry(ev.token);
+				break;
+
+			case "open_settings":
+				this.openPluginSettings(ev.tab ?? "translation");
+				break;
+
+			case "screenshot_translate_request":
+				this.handleScreenshotTranslateRequest(ev);
+				break;
+
 			case "replace_obsidian": {
 				const res = replaceObsidianSelection(this.app, ev.text);
 				this.helper.send({
@@ -943,6 +1148,11 @@ export default class SelectionAssistantPlugin extends Plugin {
 	}
 
 	private handleActionClicked(ev: Extract<HelperEvent, { type: "action_clicked" }>): void {
+		if (ev.action === "screenshot_translate") {
+			this.helper.send({ type: "start_screenshot_translate" });
+			return;
+		}
+
 		let text = ev.text;
 		let editability: Editability = ev.editability;
 		const cardMode = isCardActionMode(ev.action) ? ev.action : null;
@@ -963,6 +1173,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 						token: ev.token,
 						mode: cardMode,
 						error: snap.isPassword ? "安全策略：密码输入框禁止取词发送模型。" : "未检测到有效选区，请重新划选或双击文本。",
+						errorAction: "none",
 					});
 				} else if (ev.action === "copy") {
 					this.helper.send({ type: "dismiss" });
@@ -1013,7 +1224,9 @@ export default class SelectionAssistantPlugin extends Plugin {
 		this.activeSession = {
 			token: ev.token,
 			host: "companion",
+			sessionKind: "selection",
 			mode: cardMode,
+			lastTarget: target,
 			sourceText: text,
 			detection,
 			processName: ev.processName,
@@ -1024,34 +1237,166 @@ export default class SelectionAssistantPlugin extends Plugin {
 		this.runTranslation(this.activeSession, target);
 	}
 
+	private handleScreenshotTranslateRequest(
+		ev: Extract<HelperEvent, { type: "screenshot_translate_request" }>,
+	): void {
+		if (ev.error) {
+			this.clearActiveSession(true);
+			this.recordDiagnostic({
+				event: "screenshot_translate",
+				reason: `${ev.engine}:${ev.error}`,
+				processName: "",
+				strategy: ev.engine,
+				editability: "readonly",
+			});
+			const errorAction: CardErrorAction = ev.fallbackEngine ? "switch_engine" : "none";
+			this.helper.send({
+				type: "translation_error",
+				token: ev.token,
+				mode: "translate",
+				error: ev.error,
+				errorAction,
+				...(ev.fallbackEngine ? { fallbackEngine: ev.fallbackEngine } : {}),
+			});
+			return;
+		}
+
+		this.clearActiveSession(true);
+		const primary = resolveLanguageOrDefault(this.settings.primaryTargetLanguage, "zh-Hans");
+
+		if (ev.engine === "local_ocr") {
+			const ocrText = (ev.ocrText ?? "").trim();
+			if (!ocrText) {
+				const fallbackEngine: ScreenshotTranslateEngine | undefined = ev.blockedByBlacklist
+					? undefined
+					: "vision_llm";
+				this.helper.send({
+					type: "translation_error",
+					token: ev.token,
+					mode: "translate",
+					error: "本地 OCR 未识别到清晰文字。",
+					errorAction: fallbackEngine ? "switch_engine" : "none",
+					...(fallbackEngine ? { fallbackEngine } : {}),
+				});
+				return;
+			}
+			const detection = detectLanguage(ocrText);
+			const target = resolveSmartTargetLanguage(
+				detection,
+				this.settings.primaryTargetLanguage,
+				this.settings.secondaryTargetLanguage,
+			);
+			const ocrSession: ActiveTranslationSession = {
+				token: ev.token,
+				host: "companion",
+				sessionKind: "screenshot",
+				screenshotEngine: "local_ocr",
+				mode: "translate",
+				lastTarget: target,
+				sourceText: ocrText,
+				detection,
+				processName: "",
+				editability: "readonly",
+				isObsidian: false,
+				allowEngineSwitch: !ev.blockedByBlacklist,
+			};
+			this.activeSession = ocrSession;
+			this.runTranslation(ocrSession, target);
+			return;
+		}
+
+		const base64 = (ev.imageBase64 ?? "").trim();
+		if (!base64) {
+			this.helper.send({
+				type: "translation_error",
+				token: ev.token,
+				mode: "translate",
+				error: "图像编码为空，请重新截屏。",
+				errorAction: "none",
+			});
+			return;
+		}
+
+		const visionSession: ActiveTranslationSession = {
+			token: ev.token,
+			host: "companion",
+			sessionKind: "screenshot",
+			screenshotEngine: "vision_llm",
+			mode: "translate",
+			lastTarget: primary,
+			sourceText: "",
+			detection: { confidence: 0 },
+			processName: "",
+			editability: "readonly",
+			isObsidian: false,
+			image: {
+				mimeType: ev.imageMimeType ?? "image/jpeg",
+				base64,
+			},
+			explicitTargetSelected: false,
+			allowEngineSwitch: this.helper.getStatus().ocrAvailable,
+		};
+		this.activeSession = visionSession;
+		this.runTranslation(visionSession, primary);
+	}
+
 	private handleRetranslate(token: string, targetCode: string): void {
 		if (!this.activeSession || this.activeSession.token !== token) return;
 		if (this.activeSession.mode === "optimize_prompt") return;
 		const target = getLanguage(targetCode);
 		if (!target) return;
+		this.activeSession.explicitTargetSelected = true;
 		this.activeSession.job?.cancel();
 		this.activeSession.job = undefined;
 		this.runTranslation(this.activeSession, target);
 	}
 
+	private handleRetry(token: string): void {
+		if (!this.activeSession || this.activeSession.token !== token || this.activeSession.host !== "companion") {
+			this.helper.send({
+				type: "translation_error",
+				token,
+				error: "当前会话已失效，请重新划选或截屏。",
+				errorAction: "none",
+			});
+			return;
+		}
+		this.activeSession.job?.cancel();
+		this.activeSession.job = undefined;
+		this.runTranslation(this.activeSession, this.activeSession.lastTarget);
+	}
+
 	private runTranslation(session: ActiveTranslationSession, target: Language): void {
+		session.lastTarget = target;
+		const isScreenshot = session.sessionKind === "screenshot";
+		const isVision = isScreenshot && session.screenshotEngine === "vision_llm" && Boolean(session.image);
+		const settingsTab: InAppSettingsTabTarget =
+			isVision && !this.settings.screenshotVisionUseMain ? "screenshot" : "translation";
 		const wordCard =
+			!isVision &&
 			session.mode === "translate" &&
 			this.settings.wordDictionaryCardEnabled &&
 			isWordLookupCandidate(session.sourceText);
 		const canReplace =
-			session.mode === "explain" || wordCard ? false : canOfferReplace(session.editability, session.processName);
-		const sourceLabel = session.detection.language?.label ?? "自动检测";
+			isScreenshot || session.mode === "explain" || wordCard
+				? false
+				: canOfferReplace(session.editability, session.processName);
+		const sourceLabel = isScreenshot ? "🖼 截图翻译" : (session.detection.language?.label ?? "自动检测");
 		const actionMeta = CARD_ACTION_META[session.mode];
+
+		const displayTargetCode = isVision && !session.explicitTargetSelected ? "auto" : target.code;
+		const displayTargetLabel = isVision && !session.explicitTargetSelected ? "自动" : target.label;
 
 		if (session.host === "inapp") {
 			this.inAppOverlay.beginCardStream({
 				mode: session.mode,
 				sourceText: session.sourceText,
 				sourceLangCode: session.detection.language?.code ?? null,
-				targetLangCode: target.code,
-				targetLangLabel: target.label,
+				targetLangCode: displayTargetCode,
+				targetLangLabel: displayTargetLabel,
 				editable: canReplace,
+				isImage: isVision,
+				targetWindow: session.targetWindow,
 			});
 		} else {
 			this.helper.send({
@@ -1060,25 +1405,38 @@ export default class SelectionAssistantPlugin extends Plugin {
 				mode: session.mode,
 				sourceText: session.sourceText,
 				sourceLabel,
-				targetCode: target.code,
-				targetLabel: target.label,
+				targetCode: displayTargetCode,
+				targetLabel: displayTargetLabel,
 				canReplace,
+				...(isScreenshot
+					? {
+							isScreenshot: true,
+							screenshotEngine: session.screenshotEngine,
+							allowEngineSwitch: Boolean(session.allowEngineSwitch),
+						}
+					: {}),
 			});
 		}
 
 		let conn: Connection;
 		try {
-			conn = this.getConnection();
+			conn = isVision ? resolveVisionConnection(this.settings, this.apiKeys()) : this.getConnection();
 		} catch (err) {
 			const errMsg = formatErrorMessage(err);
 			if (session.host === "inapp") {
-				this.inAppOverlay.failCardStream(errMsg);
+				this.inAppOverlay.failCardStream(errMsg, "open_settings", settingsTab);
 			} else {
-				this.helper.send({ type: "translation_error", token: session.token, error: errMsg });
+				this.helper.send({
+					type: "translation_error",
+					token: session.token,
+					error: errMsg,
+					errorAction: "open_settings",
+					settingsTab,
+				});
 			}
 			this.recordDiagnostic({
 				event: "error",
-				reason: "config-invalid",
+				reason: isVision ? "vision-config-invalid" : "config-invalid",
 				processName: session.processName,
 				strategy: session.host,
 				editability: session.editability,
@@ -1086,10 +1444,9 @@ export default class SelectionAssistantPlugin extends Plugin {
 			return;
 		}
 
-		let hasText = false;
 		let thinkingStart = 0;
 		let lastThinkingUpdate = 0;
-		let timedOut = false;
+		let settled = false;
 
 		let customPrompt = "";
 		let skills: ActiveSkillInstruction[] = [];
@@ -1111,54 +1468,142 @@ export default class SelectionAssistantPlugin extends Plugin {
 		}
 
 		let job: TranslationJob | undefined;
+		let rawJob: TranslationJob | undefined;
 		const isCurrentJob = (): boolean =>
 			job !== undefined && this.activeSession?.token === session.token && session.job === job;
 
-		job = startSelectionTranslation(conn, {
-			text: session.sourceText,
-			source: session.detection,
-			target,
-			mode: session.mode,
-			wordDictionaryCard: wordCard,
-			customPrompt,
-			skills,
-			onReasoning: () => {
-				if (hasText || !isCurrentJob()) return;
-				const now = Date.now();
-				if (!thinkingStart) thinkingStart = now;
-				if (now - lastThinkingUpdate < 300) return;
-				lastThinkingUpdate = now;
-				const sec = Math.max(1, Math.round((now - thinkingStart) / 1000));
-				const status = `思考中 (${sec}s)…`;
+		const idleLimitMs = isVision ? DEFAULT_VISION_IDLE_TIMEOUT_MS : DEFAULT_IDLE_TIMEOUT_MS;
+
+		const settleFailure = (err: unknown, timeoutInfo?: { reason: StreamTimeoutReason; limitMs: number }) => {
+			if (settled) return;
+			settled = true;
+			watchdog.dispose();
+			if (!isCurrentJob()) return;
+			session.job = undefined;
+			const isTimedOut = timeoutInfo !== undefined;
+			if (err instanceof TranslationCancelled && !isTimedOut) return;
+			const msg = timeoutInfo
+				? formatStreamTimeoutMessage(isScreenshot ? "截图翻译" : actionMeta.title, timeoutInfo.reason, timeoutInfo.limitMs)
+				: formatErrorMessage(err);
+			const allowOcrFallback =
+				session.host === "companion" && isVision && this.helper.getStatus().ocrAvailable;
+			const classified = classifyTranslationError(err, isTimedOut, { allowOcrFallback });
+			const errTab: InAppSettingsTabTarget =
+				classified.errorAction === "open_settings" ? settingsTab : "translation";
+			if (session.host === "inapp") {
+				const inAppAction: InAppCardErrorAction =
+					classified.errorAction === "switch_engine" ? "open_settings" : classified.errorAction;
+				this.inAppOverlay.failCardStream(msg, inAppAction, errTab);
+			} else {
+				this.helper.send({
+					type: "translation_error",
+					token: session.token,
+					error: msg,
+					errorAction: classified.errorAction,
+					...(classified.fallbackEngine ? { fallbackEngine: classified.fallbackEngine } : {}),
+					...(classified.errorAction === "open_settings" ? { settingsTab: errTab } : {}),
+				});
+			}
+			this.recordDiagnostic({
+				event: "error",
+				reason: timeoutInfo ? `${session.mode}-timeout-${timeoutInfo.reason}` : `${session.mode}-${classified.kind}`,
+				processName: session.processName,
+				strategy: isScreenshot ? (session.screenshotEngine ?? session.host) : session.host,
+				editability: session.editability,
+			});
+		};
+
+		const watchdog = new StreamWatchdog({
+			firstTokenTimeoutMs: idleLimitMs,
+			streamStallTimeoutMs: DEFAULT_STREAM_STALL_TIMEOUT_MS,
+			stallNoticeMs: DEFAULT_STREAM_STALL_NOTICE_MS,
+			maxReasoningWithoutTextMs: DEFAULT_MAX_REASONING_WITHOUT_TEXT_MS,
+			maxTotalTimeoutMs: DEFAULT_MAX_TOTAL_TIMEOUT_MS,
+			onStallNotice: (elapsedSec) => {
+				if (settled || !isCurrentJob()) return;
+				const status = `输出停滞 (${elapsedSec}s)…`;
 				if (session.host === "inapp") {
 					this.inAppOverlay.updateCardStatus(status);
 				} else {
 					this.helper.send({ type: "translation_status", token: session.token, status });
 				}
 			},
-			onText: (delta) => {
-				if (!isCurrentJob()) return;
-				hasText = true;
-				if (session.host === "inapp") {
-					this.inAppOverlay.appendCardDelta(delta);
-				} else {
-					this.helper.send({ type: "translation_delta", token: session.token, delta });
-				}
+			onTimeout: (reason, limitMs) => {
+				rawJob?.cancel();
+				settleFailure(new TranslationCancelled(), { reason, limitMs });
 			},
 		});
 
-		session.job = job;
-		const activeJob = job;
-		const timeoutHandle = window.setTimeout(() => {
-			if (isCurrentJob()) {
-				timedOut = true;
-				activeJob.cancel();
+		const onReasoning = () => {
+			if (settled || !isCurrentJob()) return;
+			if (!watchdog.markReasoning()) return;
+			const now = Date.now();
+			if (!thinkingStart) thinkingStart = now;
+			if (now - lastThinkingUpdate < 300) return;
+			lastThinkingUpdate = now;
+			const sec = Math.max(1, Math.round((now - thinkingStart) / 1000));
+			const status = `思考中 (${sec}s)…`;
+			if (session.host === "inapp") {
+				this.inAppOverlay.updateCardStatus(status);
+			} else {
+				this.helper.send({ type: "translation_status", token: session.token, status });
 			}
-		}, 45_000);
+		};
+
+		const onText = (delta: string) => {
+			if (settled || !isCurrentJob()) return;
+			watchdog.markText();
+			if (session.host === "inapp") {
+				this.inAppOverlay.appendCardDelta(delta);
+			} else {
+				this.helper.send({ type: "translation_delta", token: session.token, delta });
+			}
+		};
+
+		if (isVision && session.image) {
+			const primary = resolveLanguageOrDefault(this.settings.primaryTargetLanguage, "zh-Hans");
+			const secondary = resolveLanguageOrDefault(this.settings.secondaryTargetLanguage, "en");
+			rawJob = startImageTranslation(conn, {
+				image: session.image,
+				primary,
+				secondary,
+				explicitTarget: session.explicitTargetSelected ? target : undefined,
+				customPrompt,
+				skills,
+				onReasoning,
+				onText,
+			});
+		} else {
+			rawJob = startSelectionTranslation(conn, {
+				text: session.sourceText,
+				source: session.detection,
+				target,
+				mode: session.mode,
+				wordDictionaryCard: wordCard,
+				customPrompt,
+				skills,
+				onReasoning,
+				onText,
+			});
+		}
+
+		const startedRawJob = rawJob;
+		job = {
+			result: startedRawJob.result,
+			cancel: () => {
+				settled = true;
+				watchdog.dispose();
+				startedRawJob.cancel();
+			},
+		};
+		session.job = job;
+		watchdog.start();
 
 		job.result
 			.then(({ text, truncated }) => {
-				window.clearTimeout(timeoutHandle);
+				if (settled) return;
+				settled = true;
+				watchdog.dispose();
 				if (!isCurrentJob()) return;
 				session.job = undefined;
 				if (session.host === "inapp") {
@@ -1167,33 +1612,15 @@ export default class SelectionAssistantPlugin extends Plugin {
 					this.helper.send({ type: "translation_done", token: session.token, text, truncated });
 				}
 				this.recordDiagnostic({
-					event: actionMeta.doneEvent,
+					event: isScreenshot ? "screenshot_translate" : actionMeta.doneEvent,
 					reason: truncated ? "truncated" : "ok",
 					processName: session.processName,
-					strategy: session.host,
+					strategy: isScreenshot ? (session.screenshotEngine ?? session.host) : session.host,
 					editability: session.editability,
 				});
 			})
 			.catch((err) => {
-				window.clearTimeout(timeoutHandle);
-				if (!isCurrentJob()) return;
-				session.job = undefined;
-				if (err instanceof TranslationCancelled && !timedOut) return;
-				const msg = timedOut
-					? `${actionMeta.title}请求超时（45秒），请检查模型服务或重试。`
-					: formatErrorMessage(err);
-				if (session.host === "inapp") {
-					this.inAppOverlay.failCardStream(msg);
-				} else {
-					this.helper.send({ type: "translation_error", token: session.token, error: msg });
-				}
-				this.recordDiagnostic({
-					event: "error",
-					reason: timedOut ? `${session.mode}-timeout` : `${session.mode}-failed`,
-					processName: session.processName,
-					strategy: session.host,
-					editability: session.editability,
-				});
+				settleFailure(err);
 			});
 	}
 
@@ -1220,12 +1647,15 @@ export default class SelectionAssistantPlugin extends Plugin {
 	}
 
 	private clearActiveSession(cancelJob: boolean): void {
+		this.clipboardImageSeq++;
 		if (!this.activeSession) return;
 		if (cancelJob) {
 			this.activeSession.job?.cancel();
 		}
-		// Immediately drop volatile in-memory selected text.
+		// Immediately drop volatile in-memory selected text and image references.
 		this.activeSession.sourceText = "";
+		this.activeSession.image = undefined;
+		this.activeSession.targetWindow = undefined;
 		this.activeSession = null;
 	}
 }

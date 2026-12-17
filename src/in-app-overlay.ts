@@ -5,12 +5,15 @@ import { readObsidianSelection } from "./obsidian-bridge.ts";
 import { MAX_VISIBLE_TOOLBAR_BUTTONS } from "./policy.ts";
 import {
 	BUILTIN_TOOLBAR_META,
+	IN_APP_EXCLUDED_BUTTONS,
 	clampDraggedPosition,
 	clampHoverPillPosition,
 	clampOverlayPosition,
+	computeImageScaleDimensions,
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
 	getCardResultNoun,
+	isInAppToolbarButton,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
 	parseInlineMarkdown,
@@ -22,22 +25,28 @@ import {
 	stripMarkdownForSpeech,
 	type AnchorBox,
 	type BuiltInToolbarButtonId,
+	type ImageScaleDimensions,
+	type InAppCardErrorAction,
+	type InAppSettingsTabTarget,
 	type InAppSpeechTarget,
 	type InlineSegment,
 	type MarkdownBlock,
 	type Point2D,
 	type SizeBox,
 } from "./in-app-overlay-utils.ts";
-import type { CardActionMode, SelectionAssistantSettings, ToolbarButtonId } from "./types.ts";
+import type { CardActionMode, SelectionAssistantSettings } from "./types.ts";
 
 export {
 	BUILTIN_TOOLBAR_META,
+	IN_APP_EXCLUDED_BUTTONS,
 	clampDraggedPosition,
 	clampHoverPillPosition,
 	clampOverlayPosition,
+	computeImageScaleDimensions,
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
 	getCardResultNoun,
+	isInAppToolbarButton,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
 	parseInlineMarkdown,
@@ -49,6 +58,9 @@ export {
 	stripMarkdownForSpeech,
 	type AnchorBox,
 	type BuiltInToolbarButtonId,
+	type ImageScaleDimensions,
+	type InAppCardErrorAction,
+	type InAppSettingsTabTarget,
 	type InAppSpeechTarget,
 	type InlineSegment,
 	type MarkdownBlock,
@@ -77,6 +89,9 @@ export interface InAppOverlayHost {
 		editable: boolean;
 		targetLangCode?: string;
 	}) => void;
+	onRetry: () => void;
+	onRetranslate: (targetLangCode: string) => void;
+	onOpenSettings: (tab: InAppSettingsTabTarget) => void;
 	onCancelAiAction: () => void;
 	onReplaceText: (text: string) => { ok: boolean; reason: string };
 	onDiagnostic: (event: string, reason: string) => void;
@@ -89,6 +104,8 @@ export interface BeginCardStreamInfo {
 	targetLangCode: string;
 	targetLangLabel: string;
 	editable: boolean;
+	isImage?: boolean;
+	targetWindow?: Window;
 }
 
 interface ManagedTimer {
@@ -116,6 +133,7 @@ const CARD_COPY_FEEDBACK_MS = 900;
 const SPEAK_MENU_LEAVE_DEBOUNCE_MS = 150;
 const HOVER_OPEN_DELAY_MS = 120;
 const HOVER_CLOSE_DELAY_MS = 120;
+const RETRY_WATCHDOG_MS = 3000;
 
 function clearManagedTimer(timer: ManagedTimer | null): null {
 	if (timer) {
@@ -135,10 +153,6 @@ function asHtmlElement(node: Node | null): HTMLElement | null {
 	if (!node) return null;
 	if (node.nodeType === 1) return node as HTMLElement;
 	return node.parentElement;
-}
-
-function isBuiltInButtonId(id: ToolbarButtonId): id is BuiltInToolbarButtonId {
-	return id !== "screenshot";
 }
 
 function isCardActionMode(id: BuiltInToolbarButtonId): id is CardActionMode {
@@ -483,6 +497,7 @@ export class InAppOverlayManager {
 	private cardSpeakMenuEl: HTMLDivElement | null = null;
 	private cardSpeakSourceItemEl: HTMLButtonElement | null = null;
 	private cardSpeakTransItemEl: HTMLButtonElement | null = null;
+	private cardErrorActionBtnEl: HTMLButtonElement | null = null;
 
 	// Streaming card runtime state (volatile RAM only; wiped on dismissAll / destroy)
 	private cardVisible = false;
@@ -491,6 +506,10 @@ export class InAppOverlayManager {
 	private cardState: "idle" | "streaming" | "done" | "error" = "idle";
 	private cardMode: CardActionMode = "translate";
 	private cardEditable = false;
+	private cardIsImage = false;
+	private cardErrorAction: InAppCardErrorAction = "none";
+	private cardErrorSettingsTab: InAppSettingsTabTarget = "translation";
+	private retryPending = false;
 	private sourceText = "";
 	private resultText = "";
 	private sourceLangCode: string | null = null;
@@ -509,6 +528,7 @@ export class InAppOverlayManager {
 	private clickSuppressTimer: ManagedTimer | null = null;
 	private hoverOpenTimer: ManagedTimer | null = null;
 	private hoverCloseTimer: ManagedTimer | null = null;
+	private retryWatchdogTimer: ManagedTimer | null = null;
 
 	constructor(host: InAppOverlayHost) {
 		this.host = host;
@@ -650,6 +670,10 @@ export class InAppOverlayManager {
 			if (this.probeTimer?.win === win) {
 				this.probeTimer = clearManagedTimer(this.probeTimer);
 			}
+			if (this.retryWatchdogTimer?.win === win) {
+				this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
+				this.retryPending = false;
+			}
 			this.speech.stopIfWindow(win);
 			if (this.activeOverlayWin === win) {
 				if (this.cardVisible) {
@@ -724,6 +748,11 @@ export class InAppOverlayManager {
 
 		this.cardMode = "translate";
 		this.cardEditable = false;
+		this.cardIsImage = false;
+		this.cardErrorAction = "none";
+		this.cardErrorSettingsTab = "translation";
+		this.retryPending = false;
+		this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
 		this.cardState = "done";
 		this.sourceText = "";
 		this.sourceLangCode = "en";
@@ -741,6 +770,7 @@ export class InAppOverlayManager {
 		this.cardStatusEl?.addClass("is-hidden");
 		this.cardErrorEl?.addClass("is-hidden");
 		this.cardNoteEl?.addClass("is-hidden");
+		this.cardTextEl.removeClass("is-interrupted");
 		renderMarkdownCardBody(this.cardTextEl, this.resultText);
 		this.cardTextEl.removeClass("is-hidden");
 
@@ -750,6 +780,11 @@ export class InAppOverlayManager {
 		}
 		this.cardReplaceBtnEl?.addClass("is-hidden");
 		this.cardSpeakWrapEl?.addClass("is-hidden");
+		this.cardSpeakSourceItemEl?.removeClass("is-hidden");
+		if (this.cardErrorActionBtnEl) {
+			this.cardErrorActionBtnEl.disabled = true;
+			this.cardErrorActionBtnEl.addClass("is-hidden");
+		}
 		this.closeSpeakMenuImmediate();
 
 		this.cardEl.setCssProps(cssVars);
@@ -839,13 +874,19 @@ export class InAppOverlayManager {
 	}
 
 	beginCardStream(info: BeginCardStreamInfo): void {
-		const reuseActiveWin = (this.pillVisible || this.cardVisible) && this.activeOverlayWin && this.activeOverlayWin.document;
-		const win = reuseActiveWin && this.activeOverlayWin ? this.activeOverlayWin : this.resolveTargetWindow();
+		const explicitWin = info.targetWindow && info.targetWindow.document ? info.targetWindow : null;
+		const reuseActiveWin =
+			!explicitWin && (this.pillVisible || this.cardVisible) && this.activeOverlayWin && this.activeOverlayWin.document;
+		const win = explicitWin ?? (reuseActiveWin && this.activeOverlayWin ? this.activeOverlayWin : this.resolveTargetWindow());
 		this.pillPreviewMode = false;
 		this.hidePill();
 		this.speech.stop();
 		this.cardCopyTimer = clearManagedTimer(this.cardCopyTimer);
 		this.speakMenuHideTimer = clearManagedTimer(this.speakMenuHideTimer);
+		this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
+		this.retryPending = false;
+		this.cardErrorAction = "none";
+		this.cardErrorSettingsTab = "translation";
 
 		this.ensureOverlayMounted(win);
 		if (!this.cardEl || !this.cardTitleEl || !this.cardLangSelectEl || !this.cardStatusEl || !this.cardStatusTextEl) {
@@ -858,13 +899,14 @@ export class InAppOverlayManager {
 
 		this.cardMode = info.mode;
 		this.cardEditable = info.editable;
+		this.cardIsImage = Boolean(info.isImage);
 		this.cardState = "streaming";
 		this.sourceText = info.sourceText;
 		this.resultText = "";
 		this.sourceLangCode = info.sourceLangCode;
 		this.targetLangCode = info.targetLangCode;
 
-		const title = getCardModeTitle(info.mode);
+		const title = this.cardIsImage ? "🖼 截图翻译" : getCardModeTitle(info.mode);
 		const runningStatus = getCardRunningStatus(info.mode);
 		this.cardTitleEl.setText(title);
 		this.cardEl.setAttr("aria-label", title);
@@ -880,6 +922,7 @@ export class InAppOverlayManager {
 
 		if (this.cardTextEl) {
 			this.cardTextEl.empty();
+			this.cardTextEl.removeClass("is-interrupted");
 			this.cardTextEl.addClass("is-hidden");
 		}
 		if (this.cardErrorEl) {
@@ -901,6 +944,14 @@ export class InAppOverlayManager {
 		if (this.cardSpeakWrapEl) {
 			this.cardSpeakWrapEl.addClass("is-hidden");
 		}
+		if (this.cardSpeakSourceItemEl) {
+			const hideSourceSpeech = this.cardIsImage && info.sourceText.trim().length === 0;
+			this.cardSpeakSourceItemEl.toggleClass("is-hidden", hideSourceSpeech);
+		}
+		if (this.cardErrorActionBtnEl) {
+			this.cardErrorActionBtnEl.disabled = true;
+			this.cardErrorActionBtnEl.addClass("is-hidden");
+		}
 		this.closeSpeakMenuImmediate();
 
 		const cssVars = resolveInAppSkinCssVars(this.host.getSettings(), this.host.isDarkTheme());
@@ -909,7 +960,9 @@ export class InAppOverlayManager {
 		this.cardVisible = true;
 
 		if (!this.cardHasManualPos) {
-			const anchor = this.lastAnchor ?? this.computeSelectionAnchor(win);
+			const anchor = this.cardIsImage
+				? this.computeCenterUpperAnchor(win)
+				: (this.lastAnchor ?? this.computeSelectionAnchor(win));
 			this.lastAnchor = anchor;
 			const rect = this.cardEl.getBoundingClientRect();
 			const size: SizeBox = {
@@ -931,14 +984,16 @@ export class InAppOverlayManager {
 	}
 
 	updateCardStatus(status: string): void {
-		if (!this.cardVisible || !this.cardStatusEl || !this.cardStatusTextEl) return;
+		if (!this.cardVisible || this.cardState !== "streaming" || !this.cardStatusEl || !this.cardStatusTextEl) return;
 		const clean = status.trim();
 		if (!clean) {
 			this.cardStatusEl.addClass("is-hidden");
 			return;
 		}
 		this.cardStatusTextEl.setText(clean);
-		this.cardStatusEl.removeClass("is-hidden");
+		if (this.resultText.trim().length === 0) {
+			this.cardStatusEl.removeClass("is-hidden");
+		}
 		if (this.cardHeaderStatusEl) {
 			this.cardHeaderStatusEl.setText(clean);
 			this.cardHeaderStatusEl.removeClass("is-hidden", "is-error");
@@ -972,6 +1027,10 @@ export class InAppOverlayManager {
 	}
 
 	finishCardStream(text: string, truncated: boolean): void {
+		this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
+		this.retryPending = false;
+		this.cardErrorAction = "none";
+		this.cardErrorSettingsTab = "translation";
 		if (!this.cardVisible) return;
 		this.resultText = text;
 		this.cardState = "done";
@@ -990,8 +1049,13 @@ export class InAppOverlayManager {
 			this.cardErrorEl.addClass("is-hidden");
 		}
 		if (this.cardTextEl) {
+			this.cardTextEl.removeClass("is-interrupted");
 			renderMarkdownCardBody(this.cardTextEl, text);
 			this.cardTextEl.removeClass("is-hidden");
+		}
+		if (this.cardErrorActionBtnEl) {
+			this.cardErrorActionBtnEl.disabled = true;
+			this.cardErrorActionBtnEl.addClass("is-hidden");
 		}
 		if (this.cardNoteEl) {
 			if (truncated) {
@@ -1026,21 +1090,65 @@ export class InAppOverlayManager {
 		this.reclampCardInViewport();
 	}
 
-	failCardStream(message: string): void {
+	failCardStream(
+		message: string,
+		errorAction: InAppCardErrorAction = "none",
+		settingsTab: InAppSettingsTabTarget = "translation",
+	): void {
+		this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
+		this.retryPending = false;
 		if (!this.cardVisible) return;
+
 		this.cardState = "error";
+		const normalizedAction: InAppCardErrorAction =
+			errorAction === "retry" || errorAction === "open_settings" ? errorAction : "none";
+		this.cardErrorAction = normalizedAction;
+		this.cardErrorSettingsTab = settingsTab === "screenshot" ? "screenshot" : "translation";
+
 		if (this.cardStatusEl) {
 			this.cardStatusEl.addClass("is-hidden");
 		}
-		if (this.cardHeaderStatusEl) {
-			this.cardHeaderStatusEl.setText("出错");
-			this.cardHeaderStatusEl.removeClass("is-hidden");
-			this.cardHeaderStatusEl.addClass("is-error");
+
+		const hasPartialText = this.resultText.trim().length > 0;
+		if (hasPartialText) {
+			if (this.cardTextEl) {
+				this.cardTextEl.removeClass("is-hidden");
+				this.cardTextEl.addClass("is-interrupted");
+			}
+			if (this.cardCopyBtnEl) {
+				this.cardCopyBtnEl.disabled = false;
+			}
+			if (this.cardHeaderStatusEl) {
+				this.cardHeaderStatusEl.setText("已中断");
+				this.cardHeaderStatusEl.removeClass("is-hidden");
+				this.cardHeaderStatusEl.addClass("is-error");
+			}
+			if (this.cardErrorEl) {
+				this.cardErrorEl.setText(`⚠ 已中断：${message || "请求失败"}`);
+				this.cardErrorEl.removeClass("is-hidden");
+			}
+			if (this.cardBodyEl) {
+				this.cardBodyEl.scrollTop = this.cardBodyEl.scrollHeight;
+			}
+		} else {
+			if (this.cardTextEl) {
+				this.cardTextEl.addClass("is-hidden");
+				this.cardTextEl.removeClass("is-interrupted");
+			}
+			if (this.cardCopyBtnEl) {
+				this.cardCopyBtnEl.disabled = true;
+			}
+			if (this.cardHeaderStatusEl) {
+				this.cardHeaderStatusEl.setText("出错");
+				this.cardHeaderStatusEl.removeClass("is-hidden");
+				this.cardHeaderStatusEl.addClass("is-error");
+			}
+			if (this.cardErrorEl) {
+				this.cardErrorEl.setText(message || "请求失败，请稍后重试。");
+				this.cardErrorEl.removeClass("is-hidden");
+			}
 		}
-		if (this.cardErrorEl) {
-			this.cardErrorEl.setText(message || "请求失败，请稍后重试。");
-			this.cardErrorEl.removeClass("is-hidden");
-		}
+
 		if (this.cardReplaceBtnEl) {
 			this.cardReplaceBtnEl.addClass("is-hidden");
 		}
@@ -1048,6 +1156,24 @@ export class InAppOverlayManager {
 			this.cardSpeakWrapEl.addClass("is-hidden");
 		}
 		this.closeSpeakMenuImmediate();
+
+		if (this.cardErrorActionBtnEl) {
+			if (this.cardState === "error" && this.cardErrorAction === "retry") {
+				this.cardErrorActionBtnEl.setText("↻ 重试");
+				this.cardErrorActionBtnEl.setAttr("aria-label", "重试当前请求");
+				this.cardErrorActionBtnEl.disabled = false;
+				this.cardErrorActionBtnEl.removeClass("is-hidden");
+			} else if (this.cardState === "error" && this.cardErrorAction === "open_settings") {
+				this.cardErrorActionBtnEl.setText("⚙ 设置");
+				this.cardErrorActionBtnEl.setAttr("aria-label", "打开插件设置");
+				this.cardErrorActionBtnEl.disabled = false;
+				this.cardErrorActionBtnEl.removeClass("is-hidden");
+			} else {
+				this.cardErrorActionBtnEl.disabled = true;
+				this.cardErrorActionBtnEl.addClass("is-hidden");
+			}
+		}
+
 		this.reclampCardInViewport();
 	}
 
@@ -1061,6 +1187,7 @@ export class InAppOverlayManager {
 		this.cardCopyTimer = clearManagedTimer(this.cardCopyTimer);
 		this.speakMenuHideTimer = clearManagedTimer(this.speakMenuHideTimer);
 		this.clickSuppressTimer = clearManagedTimer(this.clickSuppressTimer);
+		this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
 		this.pillPreviewMode = false;
 
 		if (this.activeDragCleanup) {
@@ -1081,6 +1208,7 @@ export class InAppOverlayManager {
 		}
 		if (this.cardTextEl) {
 			this.cardTextEl.empty();
+			this.cardTextEl.removeClass("is-interrupted");
 		}
 		if (this.cardErrorEl) {
 			this.cardErrorEl.setText("");
@@ -1093,11 +1221,23 @@ export class InAppOverlayManager {
 		if (this.cardStatusTextEl) {
 			this.cardStatusTextEl.setText("");
 		}
+		if (this.cardErrorActionBtnEl) {
+			this.cardErrorActionBtnEl.disabled = true;
+			this.cardErrorActionBtnEl.addClass("is-hidden");
+		}
+		if (this.cardSpeakSourceItemEl) {
+			this.cardSpeakSourceItemEl.removeClass("is-hidden");
+		}
 
 		this.cardVisible = false;
 		this.cardHasManualPos = false;
 		this.cardState = "idle";
 		this.cardEditable = false;
+		this.cardIsImage = false;
+		this.cardErrorAction = "none";
+		this.cardErrorSettingsTab = "translation";
+		this.retryPending = false;
+		this.lastAnchor = null;
 		this.suppressNextPillClick = false;
 		this.savedFocusEl = null;
 		this.savedEditableRange = null;
@@ -1267,6 +1407,7 @@ export class InAppOverlayManager {
 		this.cardSpeakMenuEl = null;
 		this.cardSpeakSourceItemEl = null;
 		this.cardSpeakTransItemEl = null;
+		this.cardErrorActionBtnEl = null;
 		this.activeOverlayWin = null;
 	}
 
@@ -1369,13 +1510,13 @@ export class InAppOverlayManager {
 		const { primary, overflow } = splitCollapsibleButtons(ordered, MAX_VISIBLE_TOOLBAR_BUTTONS);
 
 		for (const id of primary) {
-			if (isBuiltInButtonId(id)) {
+			if (isInAppToolbarButton(id)) {
 				this.pillPrimaryIds.push(id);
 				this.appendPillActionButton(this.pillPrimaryEl, id, true);
 			}
 		}
 		for (const id of overflow) {
-			if (isBuiltInButtonId(id)) {
+			if (isInAppToolbarButton(id)) {
 				this.appendPillActionButton(this.pillOverflowEl, id, false);
 			}
 		}
@@ -1889,15 +2030,13 @@ export class InAppOverlayManager {
 
 		langSelect.addEventListener("change", () => {
 			const nextLang = langSelect.value;
-			if (!nextLang || !this.sourceText) return;
+			if (!this.cardVisible || this.pillPreviewMode || !nextLang) return;
+			if (!this.cardIsImage && !this.sourceText) return;
+			this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
+			this.retryPending = false;
 			this.speech.stop();
 			this.restoreSavedFocusIfNeeded(win);
-			this.host.onStartAiAction({
-				mode: this.cardMode,
-				text: this.sourceText,
-				editable: this.cardEditable,
-				targetLangCode: nextLang,
-			});
+			this.host.onRetranslate(nextLang);
 		});
 
 		closeBtn.addEventListener("mousedown", (ev: MouseEvent) => {
@@ -2018,6 +2157,19 @@ export class InAppOverlayManager {
 			this.toggleCardSpeech(win, "translation");
 		});
 
+		const errorActionBtn = footer.createEl("button", {
+			cls: "sa-inapp-card-btn is-primary sa-inapp-error-action-btn is-hidden",
+			text: "↻ 重试",
+			attr: { type: "button", "aria-label": "重试当前请求" },
+		});
+		errorActionBtn.disabled = true;
+		errorActionBtn.addEventListener("mousedown", (ev: MouseEvent) => {
+			ev.preventDefault();
+		});
+		errorActionBtn.addEventListener("click", () => {
+			this.handleCardErrorActionClick(win);
+		});
+
 		this.cardEl = card;
 		this.cardTitleEl = titleEl;
 		this.cardHeaderStatusEl = headerStatusEl;
@@ -2035,6 +2187,58 @@ export class InAppOverlayManager {
 		this.cardSpeakMenuEl = speakMenu;
 		this.cardSpeakSourceItemEl = speakSourceItem;
 		this.cardSpeakTransItemEl = speakTransItem;
+		this.cardErrorActionBtnEl = errorActionBtn;
+	}
+
+	private handleCardErrorActionClick(win: Window): void {
+		if (!this.cardVisible || this.cardState !== "error") return;
+
+		if (this.cardErrorAction === "open_settings") {
+			const tab = this.cardErrorSettingsTab;
+			this.host.onCancelAiAction();
+			this.speech.stop();
+			this.dismissAll();
+			this.host.onOpenSettings(tab);
+			return;
+		}
+
+		if (this.cardErrorAction === "retry") {
+			if (this.retryPending) return;
+			this.retryPending = true;
+			if (this.cardErrorActionBtnEl) {
+				this.cardErrorActionBtnEl.disabled = true;
+				this.cardErrorActionBtnEl.addClass("is-hidden");
+			}
+			if (this.cardHeaderStatusEl) {
+				this.cardHeaderStatusEl.setText("重试中…");
+				this.cardHeaderStatusEl.removeClass("is-hidden", "is-error");
+			}
+			this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
+			const id = win.setTimeout(() => {
+				this.retryWatchdogTimer = null;
+				if (
+					this.retryPending &&
+					this.cardVisible &&
+					this.cardState === "error" &&
+					this.cardErrorAction === "retry"
+				) {
+					this.retryPending = false;
+					if (this.cardHeaderStatusEl) {
+						this.cardHeaderStatusEl.setText("重试无响应");
+						this.cardHeaderStatusEl.removeClass("is-hidden");
+						this.cardHeaderStatusEl.addClass("is-error");
+					}
+					if (this.cardErrorActionBtnEl) {
+						this.cardErrorActionBtnEl.setText("↻ 重试");
+						this.cardErrorActionBtnEl.setAttr("aria-label", "重试当前请求");
+						this.cardErrorActionBtnEl.disabled = false;
+						this.cardErrorActionBtnEl.removeClass("is-hidden");
+					}
+				}
+			}, RETRY_WATCHDOG_MS);
+			this.retryWatchdogTimer = { win, id };
+			this.host.onRetry();
+		}
 	}
 
 	private populateLanguageSelect(mode: CardActionMode, targetLangCode: string, targetLangLabel: string): void {
@@ -2126,10 +2330,12 @@ export class InAppOverlayManager {
 		if (target === "source") {
 			langHint = this.sourceLangCode ?? detectLanguage(text).language?.code ?? null;
 		} else {
+			const explicitTargetLang =
+				this.targetLangCode && this.targetLangCode !== "auto" ? this.targetLangCode : null;
 			langHint =
 				this.cardMode === "optimize_prompt"
 					? (detectLanguage(text).language?.code ?? this.sourceLangCode)
-					: (this.targetLangCode || detectLanguage(text).language?.code || null);
+					: (explicitTargetLang ?? detectLanguage(text).language?.code ?? null);
 		}
 
 		const settings = this.host.getSettings();
@@ -2442,6 +2648,12 @@ export class InAppOverlayManager {
 				}
 			}
 		}
+	}
+
+	private computeCenterUpperAnchor(win: Window): AnchorBox {
+		const cx = Math.round(win.innerWidth / 2);
+		const cy = Math.round(win.innerHeight * 0.24);
+		return { left: cx - 40, top: cy - 12, right: cx + 40, bottom: cy + 12 };
 	}
 
 	private computeSelectionAnchor(win: Window, fallbackPoint?: Point2D): AnchorBox {
