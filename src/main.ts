@@ -102,6 +102,11 @@ import {
 	type TranslationJob,
 } from "./types.ts";
 
+const IS_MAC = process.platform === "darwin";
+const IS_NATIVE_COMPANION_OS = process.platform === "win32" || process.platform === "darwin";
+const COMPANION_OS_LABEL = IS_MAC ? "macOS" : "Windows";
+const COMPANION_BINARY_NAME = IS_MAC ? "selection-helper-darwin" : "selection-helper.exe";
+
 const CARD_ACTION_META: Record<CardActionMode, { title: string; doneEvent: string }> = {
 	translate: { title: "翻译", doneEvent: "translated" },
 	summary: { title: "总结", doneEvent: "summarized" },
@@ -256,6 +261,7 @@ export default class SelectionAssistantPlugin extends Plugin {
 	private testSpeech!: InAppSpeechController;
 	private settingTab?: SelectionAssistantSettingTab;
 	private popoutDisposers = new Map<Window, () => void>();
+	private macGestureDisposers = new Map<Window, () => void>();
 	private wasCompanionRunning = false;
 	private statusBarEl?: HTMLElement;
 	private activeSession: ActiveTranslationSession | null = null;
@@ -343,10 +349,16 @@ export default class SelectionAssistantPlugin extends Plugin {
 		});
 
 		this.register(this.inAppOverlay.attachWindow(window));
+		if (IS_MAC) {
+			this.register(this.attachMacGestureNotifier(window));
+		}
 		this.registerEvent(
 			this.app.workspace.on("window-open", (_workspaceWin, win) => {
 				const detach = this.inAppOverlay.attachWindow(win);
 				this.popoutDisposers.set(win, detach);
+				if (IS_MAC) {
+					this.macGestureDisposers.set(win, this.attachMacGestureNotifier(win));
+				}
 			}),
 		);
 		this.registerEvent(
@@ -355,6 +367,11 @@ export default class SelectionAssistantPlugin extends Plugin {
 				if (detach) {
 					this.popoutDisposers.delete(win);
 					detach();
+				}
+				const detachMac = this.macGestureDisposers.get(win);
+				if (detachMac) {
+					this.macGestureDisposers.delete(win);
+					detachMac();
 				}
 			}),
 		);
@@ -415,14 +432,14 @@ export default class SelectionAssistantPlugin extends Plugin {
 
 		this.addCommand({
 			id: "restart-helper",
-			name: "Restart optional Windows companion",
+			name: "Restart optional desktop companion",
 			callback: () => {
-				if (process.platform !== "win32") {
-					new Notice("可选 Windows 全局伴生程序仅支持 Windows 系统；当前已运行在内置模式。");
+				if (!IS_NATIVE_COMPANION_OS) {
+					new Notice("可选桌面全局伴生程序仅支持 Windows 与 macOS 系统；当前已运行在内置模式。");
 					return;
 				}
 				this.restartHelper();
-				new Notice("正在重新检测并启动可选 Windows 伴生程序…");
+				new Notice(`正在重新检测并启动可选 ${COMPANION_OS_LABEL} 伴生程序…`);
 			},
 		});
 
@@ -431,12 +448,12 @@ export default class SelectionAssistantPlugin extends Plugin {
 			name: "Start screenshot capture",
 			callback: () => {
 				if (!this.isCompanionRunning()) {
-					new Notice("桌面截图需要可选的 Windows 伴生程序（selection-helper.exe）。请在设置 → 截图与唤起中配置。");
+					new Notice(`桌面截图需要可选的 ${COMPANION_OS_LABEL} 伴生程序（${COMPANION_BINARY_NAME}）。请在设置 → 截图与唤起中配置。`);
 					return;
 				}
 				this.runWhenEnabledAndHelperReady(
 					() => this.startScreenshotCapture(),
-					"可选 Windows 伴生程序当前未运行，无法启动截图。",
+					`可选 ${COMPANION_OS_LABEL} 伴生程序当前未运行，无法启动截图。`,
 				);
 			},
 		});
@@ -446,12 +463,12 @@ export default class SelectionAssistantPlugin extends Plugin {
 			name: "Start screenshot translation",
 			callback: () => {
 				if (!this.isCompanionRunning()) {
-					new Notice("全屏截图翻译需要可选的 Windows 伴生程序（selection-helper.exe）；内置模式可使用「Translate clipboard image」命令。");
+					new Notice(`全屏截图翻译需要可选的 ${COMPANION_OS_LABEL} 伴生程序（${COMPANION_BINARY_NAME}）；内置模式可使用「Translate clipboard image」命令。`);
 					return;
 				}
 				this.runWhenEnabledAndHelperReady(
 					() => this.startScreenshotTranslate(),
-					"可选 Windows 伴生程序当前未运行，无法启动截图翻译。",
+					`可选 ${COMPANION_OS_LABEL} 伴生程序当前未运行，无法启动截图翻译。`,
 				);
 			},
 		});
@@ -469,12 +486,12 @@ export default class SelectionAssistantPlugin extends Plugin {
 			name: "Show quick screenshot toolbar",
 			callback: () => {
 				if (!this.isCompanionRunning()) {
-					new Notice("快捷截图浮栏需要可选的 Windows 伴生程序（selection-helper.exe）。请在设置 → 截图与唤起中配置。");
+					new Notice(`快捷截图浮栏需要可选的 ${COMPANION_OS_LABEL} 伴生程序（${COMPANION_BINARY_NAME}）。请在设置 → 截图与唤起中配置。`);
 					return;
 				}
 				this.runWhenEnabledAndHelperReady(
 					() => this.showQuickToolbar(),
-					"可选 Windows 伴生程序当前未运行，无法呼出浮栏。",
+					`可选 ${COMPANION_OS_LABEL} 伴生程序当前未运行，无法呼出浮栏。`,
 				);
 			},
 		});
@@ -496,7 +513,14 @@ export default class SelectionAssistantPlugin extends Plugin {
 		}
 		this.clearActiveSession(true);
 		this.testSpeech?.stop();
+		for (const detach of this.popoutDisposers.values()) {
+			detach();
+		}
 		this.popoutDisposers.clear();
+		for (const detachMac of this.macGestureDisposers.values()) {
+			detachMac();
+		}
+		this.macGestureDisposers.clear();
 		this.inAppOverlay?.destroy();
 		this.helper?.stop();
 	}
@@ -612,12 +636,18 @@ export default class SelectionAssistantPlugin extends Plugin {
 
 	runHelperSelfTest(): void {
 		if (!this.isCompanionRunning()) {
-			new Notice("当前运行在内置模式（未启动可选 Windows 伴生程序），无需伴生自检。");
+			new Notice(`当前运行在内置模式（未启动可选 ${COMPANION_OS_LABEL} 伴生程序），无需伴生自检。`);
 			return;
 		}
 		const sent = this.helper.requestSelfTest();
 		if (!sent) {
-			new Notice("可选 Windows 伴生程序当前未运行，请先重新检测启动。");
+			new Notice(`可选 ${COMPANION_OS_LABEL} 伴生程序当前未运行，请先重新检测启动。`);
+		}
+	}
+
+	requestHelperAccessibility(): void {
+		if (!this.helper.requestAccessibility()) {
+			new Notice(`可选 ${COMPANION_OS_LABEL} 伴生程序未运行，请先重新检测启动。`);
 		}
 	}
 
@@ -803,17 +833,71 @@ export default class SelectionAssistantPlugin extends Plugin {
 			this.statusBarEl.setAttr("aria-label", "划词助手已暂停（点击开启）");
 		} else if (st.state === "running") {
 			this.statusBarEl.setText("划词助手 · 全局");
-			this.statusBarEl.setAttr("aria-label", `划词助手 · Windows 全局伴生运行中 (PID ${st.pid})，点击暂停`);
+			this.statusBarEl.setAttr("aria-label", `划词助手 · ${COMPANION_OS_LABEL} 全局伴生运行中 (PID ${st.pid})，点击暂停`);
 		} else if (st.state === "starting") {
 			this.statusBarEl.setText("划词助手（伴生启动中…）");
-			this.statusBarEl.setAttr("aria-label", "正在启动可选 Windows 伴生程序…");
+			this.statusBarEl.setAttr("aria-label", `正在启动可选 ${COMPANION_OS_LABEL} 伴生程序…`);
 		} else if (st.state === "error") {
 			this.statusBarEl.setText("划词助手（伴生异常）");
-			this.statusBarEl.setAttr("aria-label", st.lastError || "可选 Windows 伴生程序异常（内置模式仍可用）");
+			this.statusBarEl.setAttr("aria-label", st.lastError || `可选 ${COMPANION_OS_LABEL} 伴生程序异常（内置模式仍可用）`);
 		} else {
 			this.statusBarEl.setText("划词助手");
 			this.statusBarEl.setAttr("aria-label", "划词助手 · 内置模式运行中（点击暂停）");
 		}
+	}
+
+	private attachMacGestureNotifier(win: Window): () => void {
+		let downX = 0;
+		let downY = 0;
+		let downAt = 0;
+		let probeTimer: number | null = null;
+		const clearProbe = () => {
+			if (probeTimer !== null) {
+				win.clearTimeout(probeTimer);
+				probeTimer = null;
+			}
+		};
+		const schedule = (trigger: "drag" | "dblclick", screenX: number, screenY: number) => {
+			clearProbe();
+			probeTimer = win.setTimeout(() => {
+				probeTimer = null;
+				if (!this.settings.enabled) return;
+				if (!this.isCompanionRunning()) return;
+				if (trigger === "drag" && !this.settings.dragEnabled) return;
+				if (trigger === "dblclick" && !this.settings.dblClickEnabled) return;
+				if (probeObsidianSelection(this.app).hasSelection) {
+					this.helper.notifyObsidianGesture(trigger, screenX, screenY);
+				}
+			}, 35);
+		};
+		const onMouseDown = (ev: MouseEvent) => {
+			if (ev.button !== 0) return;
+			downX = ev.screenX;
+			downY = ev.screenY;
+			downAt = Date.now();
+		};
+		const onMouseUp = (ev: MouseEvent) => {
+			if (ev.button !== 0 || downAt === 0) return;
+			const held = Date.now() - downAt;
+			downAt = 0;
+			const dist = Math.hypot(ev.screenX - downX, ev.screenY - downY);
+			if (dist >= 8 && held >= 35) {
+				schedule("drag", ev.screenX, ev.screenY);
+			}
+		};
+		const onDblClick = (ev: MouseEvent) => {
+			if (ev.button !== 0) return;
+			schedule("dblclick", ev.screenX, ev.screenY);
+		};
+		win.document.addEventListener("mousedown", onMouseDown, true);
+		win.document.addEventListener("mouseup", onMouseUp, true);
+		win.document.addEventListener("dblclick", onDblClick, true);
+		return () => {
+			clearProbe();
+			win.document.removeEventListener("mousedown", onMouseDown, true);
+			win.document.removeEventListener("mouseup", onMouseUp, true);
+			win.document.removeEventListener("dblclick", onDblClick, true);
+		};
 	}
 
 	private runSelectionCommand(mode: CardActionMode | "speak"): void {
@@ -844,6 +928,9 @@ export default class SelectionAssistantPlugin extends Plugin {
 				volume: this.settings.ttsVolume,
 			});
 			return;
+		}
+		if (mode !== "speak" && this.isCompanionRunning()) {
+			this.helper.send({ type: "dismiss" });
 		}
 
 		if (!this.inAppOverlay.triggerFromCommand(mode)) {

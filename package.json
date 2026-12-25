@@ -1,6 +1,6 @@
 {
 	"name": "selection-assistant-obsidian",
-	"version": "1.0.4",
+	"version": "1.0.5",
 	"type": "module",
 	"private": true,
 	"license": "MIT",
@@ -11,7 +11,7 @@
 	},
 	"homepage": "https://github.com/lambda9527-a11y/selection-assistant-obsidian#readme",
 	"bugs": "https://github.com/lambda9527-a11y/selection-assistant-obsidian/issues",
-	"description": "Floating selection toolbar for streaming AI translation, explanation, summary, prompt optimization, and read-aloud, plus optional Windows global companion.",
+	"description": "Floating selection toolbar for streaming AI translation, explanation, summary, prompt optimization, and read-aloud, plus optional macOS and Windows global companions.",
 	"keywords": [
 		"obsidian",
 		"obsidian-plugin",
@@ -25,6 +25,7 @@
 		"typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
 		"build": "tsc --noEmit && node esbuild.config.mjs",
 		"build:helper": "node scripts/build-helper.mjs",
+		"build:helper:macos": "node scripts/build-helper-macos.mjs",
 		"test": "node --test --experimental-strip-types test/*.test.ts"
 	},
 	"devDependencies": {

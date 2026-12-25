@@ -2,6 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { FileSystemAdapter, type App } from "obsidian";
+import { resolveMacCacheHelperPath, stageMacHelperBinary } from "./mac-helper-stage.ts";
+export { resolveMacCacheHelperPath, stageMacHelperBinary };
 import {
 	DEFAULT_SCREENSHOT_HOTKEY,
 	normalizeOptionalHotkeyString,
@@ -52,6 +54,8 @@ export interface HelperStatusSnapshot {
 	lastError: string;
 	exePath: string;
 	lastSelfTest: SelfTestResult | null;
+	accessibilityTrusted: boolean;
+	screenCaptureTrusted: boolean;
 	sherpaStatus: SherpaRuntimeStatus;
 }
 
@@ -159,6 +163,8 @@ export class HelperBridge {
 		lastError: "",
 		exePath: "",
 		lastSelfTest: null,
+		accessibilityTrusted: process.platform === "win32",
+		screenCaptureTrusted: process.platform === "win32",
 		sherpaStatus: {
 			ready: false,
 			loaded: false,
@@ -196,7 +202,15 @@ export class HelperBridge {
 	private resolveDefaultHelperPath(): string {
 		const adapter = this.app.vault.adapter;
 		if (!(adapter instanceof FileSystemAdapter)) return "";
-		return path.join(adapter.getBasePath(), this.app.vault.configDir, "plugins", this.pluginId, "selection-helper.exe");
+		const binaryName = process.platform === "darwin" ? "selection-helper-darwin" : "selection-helper.exe";
+		return path.join(adapter.getBasePath(), this.app.vault.configDir, "plugins", this.pluginId, binaryName);
+	}
+
+	private resolveSpawnableHelperPath(sourcePath: string): string {
+		if (process.platform === "darwin") {
+			return stageMacHelperBinary(sourcePath);
+		}
+		return sourcePath;
 	}
 
 	private resolveEffectiveHelperPath(settings?: Pick<SelectionAssistantSettings, "helperExePath"> | null): string {
@@ -214,7 +228,7 @@ export class HelperBridge {
 
 		const exePath = this.resolveEffectiveHelperPath(settings);
 
-		if (process.platform !== "win32") {
+		if (process.platform !== "win32" && process.platform !== "darwin") {
 			this.markInactive("unavailable", "", exePath);
 			return;
 		}
@@ -232,10 +246,20 @@ export class HelperBridge {
 		this.parser.reset();
 		this.updateStatus({ state: "starting", lastError: "", pid: null, exePath });
 
+		let spawnPath = exePath;
+		try {
+			spawnPath = this.resolveSpawnableHelperPath(exePath);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			this.markInactive("error", `无法准备原生 Helper 可执行文件: ${msg}`, exePath);
+			this.callbacks.onDiagnostic("error", "helper-stage-failed");
+			return;
+		}
+
 		const obsidianMainPid = typeof process.ppid === "number" && process.ppid > 0 ? process.ppid : process.pid;
 		let child: ChildProcessWithoutNullStreams;
 		try {
-			child = spawn(exePath, ["--parent-pid", String(process.pid), "--obsidian-pid", String(obsidianMainPid)], {
+			child = spawn(spawnPath, ["--parent-pid", String(process.pid), "--obsidian-pid", String(obsidianMainPid)], {
 				windowsHide: true,
 				stdio: ["pipe", "pipe", "pipe"],
 			});
@@ -379,6 +403,14 @@ export class HelperBridge {
 		return this.send({ type: "self_test" });
 	}
 
+	requestAccessibility(): boolean {
+		return this.send({ type: "request_accessibility" });
+	}
+
+	notifyObsidianGesture(trigger: "drag" | "dblclick", x: number, y: number): boolean {
+		return this.send({ type: "obsidian_gesture", trigger, x: Math.round(x), y: Math.round(y) });
+	}
+
 	unloadSherpa(): boolean {
 		return this.send({ type: "unload_sherpa" });
 	}
@@ -409,6 +441,14 @@ export class HelperBridge {
 					ocrAvailable: Boolean(ev.ocrAvailable),
 					ocrLanguages,
 					defaultPicturesDir: resolvedPics,
+					accessibilityTrusted:
+						typeof ev.accessibilityTrusted === "boolean"
+							? ev.accessibilityTrusted
+							: process.platform === "win32",
+					screenCaptureTrusted:
+						typeof ev.screenCaptureTrusted === "boolean"
+							? ev.screenCaptureTrusted
+							: process.platform === "win32",
 					lastError: "",
 				});
 				if (this.latestSettings) {
@@ -417,7 +457,15 @@ export class HelperBridge {
 				break;
 			}
 			case "self_test_result":
-				this.updateStatus({ lastSelfTest: ev });
+				this.updateStatus({
+					lastSelfTest: ev,
+					...(typeof ev.accessibilityTrusted === "boolean"
+						? { accessibilityTrusted: ev.accessibilityTrusted }
+						: {}),
+					...(typeof ev.screenCaptureTrusted === "boolean"
+						? { screenCaptureTrusted: ev.screenCaptureTrusted }
+						: {}),
+				});
 				break;
 			case "sherpa_status":
 				this.updateStatus({

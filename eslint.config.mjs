@@ -7,6 +7,7 @@ export default defineConfig([
 		"node_modules",
 		"dist",
 		"helper",
+		"helper-macos",
 		"scripts",
 		"test",
 		"esbuild.config.mjs",
