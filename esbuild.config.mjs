@@ -22,4 +22,5 @@ await esbuild.build({
 if (outdir !== ".") {
 	await copyFile("manifest.json", path.join(outdir, "manifest.json"));
 	await copyFile("styles.css", path.join(outdir, "styles.css"));
+	await copyFile("floating-preload.cjs", path.join(outdir, "floating-preload.cjs"));
 }

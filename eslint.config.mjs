@@ -12,6 +12,7 @@ export default defineConfig([
 		"test",
 		"esbuild.config.mjs",
 		"eslint.config.mjs",
+		"floating-preload.cjs",
 		"main.js",
 		"versions.json",
 		"package-lock.json",

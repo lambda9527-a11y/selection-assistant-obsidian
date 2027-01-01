@@ -32,6 +32,7 @@ jobs:
             main.js
             manifest.json
             styles.css
+            floating-preload.cjs
             dist/selection-helper.exe
       - name: Create GitHub Release
         shell: pwsh
@@ -43,13 +44,15 @@ jobs:
             main.js `
             manifest.json `
             styles.css `
+            floating-preload.cjs `
             dist/selection-helper.exe `
             --title "Selection Assistant $env:TAG_NAME" `
             --generate-notes
 
   attach-optional-macos-companion:
     needs: build-and-release
-    runs-on: macos-14
+    runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
